@@ -5,6 +5,20 @@ import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Eye, EyeOff, Loader2, Lock, Mail, AlertCircle, ShieldCheck } from 'lucide-react'
 
+// §NEXT-PARAM: The middleware §AUTH-GATE redirects unauthenticated page
+// loads to /login?next=<original path+query> (e.g. /?payment=token,
+// /?store=sharma-trading) instead of letting AppShell mount and 401. After a
+// successful sign-in, return the user to exactly that location.
+// Sanitized: only same-origin paths are honored (must start with a single
+// '/') — blocks open-redirect abuse like ?next=https://evil.example or
+// ?next=//evil.example.
+function getPostLoginPath(): string {
+  if (typeof window === 'undefined') return '/'
+  const next = new URLSearchParams(window.location.search).get('next')
+  if (next && next.startsWith('/') && !next.startsWith('//')) return next
+  return '/'
+}
+
 export default function LoginPage() {
   const router = useRouter()
   const [email, setEmail] = useState('')
@@ -42,7 +56,7 @@ export default function LoginPage() {
       const data = await res.json()
 
       if (res.ok && data.ok) {
-        router.replace('/')
+        router.replace(getPostLoginPath())
         router.refresh()
       } else if (res.status === 429) {
         setError(data.error || 'Too many attempts. Please wait 15 minutes.')

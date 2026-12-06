@@ -393,3 +393,72 @@ Fresh environments would be provisioned by `prisma db push` + partial-index scri
 4. Execute the approved Path B procedure against Production (all commands are prepared here; execution requires owner credentials).
 5. Trigger and verify the Vercel Preview build (owner's Vercel access).
 6. Give the explicit approval to implement the re-baseline (this audit stops here and waits).
+
+---
+
+## 8. STANDING PRISMA POLICY — POST RE-BASELINE (owner directive, strictly enforced)
+
+Status update (2026-11-26): the re-baseline is LIVE. Remote `main` (`firdoshijklalam/bizledger`, HEAD `0d75f36`) now carries the clean single-baseline chain `prisma/migrations/20261115000000_rebaseline_base/` — byte-identical to the PG 17.11-verified 285-statement SQL (SHA-256 `2999b164…c9c8`) — plus the Vercel CI/CD pipeline (`prisma generate && prisma migrate deploy && next build`). `prisma/schema.prisma` on remote and sandbox is identical (99,180 bytes). The sandbox chain was aligned to this canonical state in commit `1c303e6`.
+
+**Any future change to `prisma/schema.prisma` (models, fields, relations, indexes) MUST follow these rules without exception:**
+
+1. **NEVER** run `npx prisma db push` or any `--accept-data-loss` variant on any branch, Neon DB, or in `vercel.json`. It causes schema drift and drops the 4 raw-SQL partial unique indexes (baseline lines ~1705–1722: in-app notification preference, ACTIVE party-staff assignment, non-null followUp, pending/scheduled reward accrual outbox).
+2. **ALWAYS** generate a proper migration after editing the schema: `npx prisma migrate dev --name <descriptive_migration_name>`. In this sandbox, run it against a disposable embedded PostgreSQL 17 (never against Production Neon).
+3. **Verify the generated SQL** inside the new `prisma/migrations/<timestamp>_<name>/migration.sql`, then commit `prisma/schema.prisma` and the new migration folder **together** before pushing to GitHub.
+4. **NEVER modify** the `vercel.json` `buildCommand` (`prisma migrate deploy` must remain intact) and never remove `PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1` or the pooled `DIRECT_URL` setup on Vercel.
+
+Regression guard (per risk R5): after any migration is generated, `prisma migrate diff --from-migrations --to-schema-datamodel` must be empty.
+
+---
+
+## 9. ADDENDUM (2026-12-04): PRODUCTION INCIDENT CONFIRMED §2.3 — HEAL MIGRATION
+
+Post-release monitoring (automated Playwright audit on the Vercel deployment)
+reported: `/api/app-settings` → HTTP 500 on EVERY bootstrap (4.6–8.5s), 4–8.5s
+latency across core API routes, zero frontend UI bugs.
+
+**Root cause — exactly the §2.3 prediction.** The Path-B `migrate resolve` marked
+`20261115000000_rebaseline_base` applied WITHOUT executing it, so production
+still lacks ~24 tables (incl. **AppSettings**) plus assorted columns/indexes.
+The replay reproduction on embedded PG 17.11 matched production's state
+digit-for-digit: 31/55 tables present, 185 legacy statements applied, **37
+failures — the identical §2.3 failure set**. Every AppSettings query → P2021
+(undefined table) → 500.
+
+**Fixes (sandbox commits `46b3501`, `82b8728`, `92de9e2` + §8 policy commit):**
+
+1. `20261126060000_heal_production_schema` — the baseline re-expressed with
+   every statement idempotent (CREATE TABLE IF NOT EXISTS ×55, CREATE [UNIQUE]
+   INDEX IF NOT EXISTS ×146 incl. the 4 partial unique indexes, FK DO-blocks
+   guarded by pg_constraint ×83). No-op on healthy DBs; on production it
+   creates exactly what is missing. Data untouched. NEXT `migrate deploy`
+   (Vercel CI/CD) executes it automatically.
+2. `20261204021059_add_performance_indexes` — 5 query-matched composites
+   (Notification businessId+createdAt / businessId+isRead+createdAt, Party
+   businessId+type+updatedAt / businessId+updatedAt, Product
+   businessId+updatedAt), generated via `prisma migrate dev` per §8.
+3. `/api/app-settings` — try/catch + schema-default fallback (200, never a
+   hard 500), per-business 60s TTL cache, pinHash no longer shipped to the
+   client, PUT refreshes the cache.
+4. `vercel.json` — functions pinned to region **sin1** (colocated with the
+   Neon ap-southeast-1 database; the dominant cause of the 4–8.5s round
+   trips). buildCommand untouched (§8 rule 4).
+5. `/api/invoices` — party include trimmed to consumer-verified fields.
+6. `46b3501` — §AUTH-GATE: unauthenticated visits no longer call
+   /api/business or /api/notifications (no console 401s); `/api/auth/me`
+   returns 200 + ok:false as a status probe.
+
+**Verification (embedded PG 17.11, isolated env):**
+- Sim A (fresh DB): baseline+healing deploy EXIT 0; healing re-deploy is a
+  complete no-op; index migration via migrate dev; parity diff EMPTY.
+- Sim B (production-like): tolerant legacy replay → resolve --applied →
+  `migrate deploy` executes healing + indexes → parity diff EMPTY
+  (**production will match the schema after the next deploy**), re-deploy
+  no-op. Post-heal: 55 app tables, AppSettings present, 208 indexes.
+- Sandbox E2E (browser): AppSettings table dropped → GET returns 200 +
+  defaults (previously the exact production 500); restored → real settings;
+  login/dashboard/parties/notifications all 200, console clean.
+
+**Deployment:** push the commits → Vercel CI/CD runs `prisma migrate deploy`
+(healing + indexes execute on production) → `next build` → app-settings 500
+gone, latency drops (region + indexes). No manual SQL needed.

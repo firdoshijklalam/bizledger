@@ -199,8 +199,19 @@ export function AppShell() {
   // NotificationsView. The count lives in the shared Zustand store so both
   // TopAppBar and NotificationsView see the same value. Subsequent updates
   // come from markRead/markAllRead POST responses.
+  //
+  // §AUTH-GATE (client-requested fix): wait for the business bootstrap to
+  // SUCCEED (businessLoaded && business) before calling /api/notifications.
+  // Previously this fired in parallel with /api/business on mount — a second
+  // guaranteed console 401 on every unauthenticated visit. The bootstrap
+  // only sets business after /api/business returns 200 (session confirmed),
+  // so the badge fetch now happens exclusively for authenticated users.
+  // (The middleware §AUTH-GATE already prevents AppShell from mounting at
+  // all without a session cookie; this covers the stale-cookie path where
+  // the bootstrap 401s and redirects before any badge fetch can fire.)
   const setUnreadTotal = useNotificationStore((s) => s.setUnreadTotal)
   useEffect(() => {
+    if (!businessLoaded || !business) return
     let mounted = true
     const fetchUnread = async () => {
       try {
@@ -216,7 +227,7 @@ export function AppShell() {
     }
     fetchUnread()
     return () => { mounted = false }
-  }, [setUnreadTotal])
+  }, [businessLoaded, business, setUnreadTotal])
 
   // §LANGUAGE-APPLY: Subscribe to the app-settings cache and apply the
   // language preference when it arrives. This avoids a separate fetch in

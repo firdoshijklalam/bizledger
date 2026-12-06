@@ -31,7 +31,16 @@ export async function GET(req: NextRequest) {
   const [invoices, totalCount] = await Promise.all([
     db.invoice.findMany({
       where,
-      include: { party: true, items: true },
+      // §AUDIT-P1D (payload trim): `party: true` shipped the FULL party row
+      // (balance, openingBalance, creditLimit, gstin, notes, searchTags, …)
+      // for every invoice in the page. Consumer-verified fields across all
+      // list consumers (billing-view phonetic search, invoice-preview,
+      // search-overlay): id, name, phone, address, qualityGrade. The index
+      // on Invoice(businessId, createdAt) serves the WHERE + ORDER BY.
+      include: {
+        party: { select: { id: true, name: true, phone: true, address: true, qualityGrade: true } },
+        items: true,
+      },
       orderBy: { createdAt: 'desc' },
       take: limit,
       skip: offset,

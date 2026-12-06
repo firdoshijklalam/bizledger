@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client'
 import { createHash } from 'crypto'
+import { SESSION_COOKIE } from '@/lib/auth/session-cookie'
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined
@@ -67,8 +68,10 @@ configureSqliteConcurrency().catch(() => {})
 
 if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = db
 
-// §SESSION-COOKIE: Must match the cookie name in src/lib/auth/session.ts
-const SESSION_COOKIE = 'bizledger_session'
+// §SESSION-COOKIE: imported from the shared edge-safe module
+// (src/lib/auth/session-cookie.ts) — the same constant src/middleware.ts
+// uses for the §AUTH-GATE. (Importing from auth/session would create a
+// db → session → db cycle; the shared module breaks it.)
 
 /**
  * Multi-tenant isolation helper.

@@ -237,6 +237,12 @@ model Notification {
   // constraint ensures only one succeeds. NULL values are allowed
   // (non-sale notifications have no invoiceId).
   @@unique([businessId, invoiceId])
+  // §AUDIT-P1 (latency): /api/notifications lists WHERE businessId [+
+  // isRead] ORDER BY createdAt DESC, and the unread-badge count is
+  // COUNT(*) WHERE businessId + isRead=false — these composites serve
+  // both without a per-business table scan + sort.
+  @@index([businessId, createdAt])
+  @@index([businessId, isRead, createdAt])
   // §FOLLOWUP-DEDUP-INDEX: Prevents duplicate follow-up reminder notifications.
   // A follow-up can have BOTH a 'followup_due_soon' AND a 'followup_overdue'
   // notification (different type values), but NOT two of the same type.
@@ -329,7 +335,11 @@ model Party {
   // SetNull preserves feedback history if a party is deleted.
   productFeedbacks    ProductFeedback[]
 
+  // §AUDIT-P1 (latency): /api/parties lists ORDER BY updatedAt DESC with an
+  // optional type filter — these composites serve filter + sort index-ordered.
   @@index([businessId])
+  @@index([businessId, type, updatedAt])
+  @@index([businessId, updatedAt])
 }
 
 model Product {
@@ -389,8 +399,10 @@ model Product {
   // FollowUp side preserves follow-up history.
   followUpProducts FollowUp[] @relation("FollowUpProduct")
 
+  // §AUDIT-P1 (latency): /api/products lists ORDER BY updatedAt DESC.
   @@index([businessId])
   @@index([supplierId])
+  @@index([businessId, updatedAt])
 }
 
 // PRD Part 35 §2: Unlimited nested sub-category tree

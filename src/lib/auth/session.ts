@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { scryptSync, randomBytes, timingSafeEqual, createHash } from 'crypto'
 import { cookies } from 'next/headers'
 import { NextResponse } from 'next/server'
+import { SESSION_COOKIE } from '@/lib/auth/session-cookie'
 
 /**
  * §AUTH: Core authentication utilities.
@@ -17,7 +18,8 @@ import { NextResponse } from 'next/server'
  * - Timing-safe comparison for password and token verification
  */
 
-const SESSION_COOKIE = 'bizledger_session'
+// §SESSION-COOKIE: imported from the shared edge-safe module (also used by
+// src/middleware.ts and src/lib/db.ts).
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
 
 // ─── Password Hashing ─────────────────────────────────────────────────────

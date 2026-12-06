@@ -4,18 +4,100 @@ import { apiError } from '@/lib/api-error'
 import { requireRole } from '@/lib/auth/session'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 
+// §APP-SETTINGS-CACHE (audit P0-1): /api/app-settings is fetched on every
+// app bootstrap (BottomTabNav + DashboardView via TanStack Query — one
+// request per session, deduped). On Vercel + Neon each cold-ish GET costs a
+// DB round-trip; this module-level TTL cache serves repeat GETs in-process
+// (per lambda instance) and is refreshed by PUT. Best-effort by design —
+// serverless instances are ephemeral and a stale window of at most TTL_MS
+// is possible after a PUT served by a different instance. Acceptable for
+// these non-critical preferences (the client applies PUTs optimistically and
+// holds its own TanStack Query cache).
+const SETTINGS_CACHE_TTL_MS = 60_000
+const settingsCache = new Map<string, { json: Record<string, unknown>; expiresAt: number }>()
+
+// §SAFE-DEFAULTS (audit P0-1): schema-default AppSettings payload, returned
+// when the DB row/table is unavailable so the app stays usable instead of
+// hard-500-ing. Mirrors prisma/schema.prisma defaults exactly (verified
+// against the model). pinHash is deliberately absent — the GET response
+// never ships it (see §SECURITY note in GET).
+function defaultAppSettings(businessId: string): Record<string, unknown> {
+  return {
+    id: null,
+    businessId,
+    notificationsEnabled: true,
+    autoBackupEnabled: false,
+    language: 'en',
+    dateFormat: 'DD/MM/YYYY',
+    invoicePrefix: 'INV',
+    pinEnabled: false,
+    lastBackupAt: null,
+    userRole: 'owner',
+    telegramEnabled: false,
+    driveEnabled: false,
+    biometricEnabled: false,
+    gateOwnerSwitch: true,
+    gateHighValueDiscount: true,
+    gateDiscountLimit: 5000,
+    gateDataExport: true,
+    gateInventoryPrice: true,
+    gateDangerZone: true,
+    externalScannerEnabled: false,
+    defaulterRegistryEnabled: true,
+    gateLockdownUntil: null,
+    onlineSalesEnabled: true,
+    offlineOnlyMode: false,
+    cloudSyncMode: false,
+    telegramFileIdMode: false,
+    appMode: 'merchant',
+    cardPreferences: null,
+    dashboardCards: null,
+    dashboardSections: null,
+    notificationChannels: null,
+    rewardThreshold: 400,
+    feedbackDelayHours: 48,
+    messageTemplates: null,
+    createdAt: null,
+    updatedAt: null,
+  }
+}
+
 // GET /api/app-settings
 export async function GET() {
   const business = await getCurrentBusiness()
   if (!business) return NextResponse.json(null)
-  const settings = await db.appSettings.findUnique({ where: { businessId: business.id } })
-  if (!settings) {
-    const created = await db.appSettings.create({ data: { businessId: business.id } })
-    // §DECIMAL-FIX-D: gateDiscountLimit is Decimal
-    return NextResponse.json(serializeDecimals(created))
+
+  // §CACHE: serve repeat GETs without a DB round-trip.
+  const cached = settingsCache.get(business.id)
+  if (cached && cached.expiresAt > Date.now()) {
+    return NextResponse.json(cached.json)
   }
-  // §DECIMAL-FIX-D: gateDiscountLimit is Decimal
-  return NextResponse.json(serializeDecimals(settings))
+
+  try {
+    let settings = await db.appSettings.findUnique({ where: { businessId: business.id } })
+    if (!settings) {
+      settings = await db.appSettings.create({ data: { businessId: business.id } })
+    }
+    // §SECURITY: never ship pinHash to the client — no client consumer
+    // exists (PIN verification is server-side in /api/pin and
+    // /api/biometric/gate, which read the hash from the DB directly).
+    const { pinHash, ...safeSettings } = settings
+    // §DECIMAL-FIX-D: gateDiscountLimit is Decimal
+    const json = serializeDecimals(safeSettings) as Record<string, unknown>
+    settingsCache.set(business.id, { json, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS })
+    return NextResponse.json(json)
+  } catch (e) {
+    // §RESILIENCE (audit P0-1): production 500'd on EVERY bootstrap when the
+    // AppSettings table was missing (Path-B re-baseline marked the baseline
+    // applied without executing it — see docs/MIGRATION_RECOVERY_FORENSIC_AUDIT.md
+    // §2.3). The healing migration restores the table; until then (and for
+    // any future transient DB error) return schema defaults so the app
+    // remains fully usable instead of hard-failing.
+    console.error('app-settings GET failed — returning safe defaults:', e)
+    const json = defaultAppSettings(business.id)
+    settingsCache.set(business.id, { json, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS })
+    return NextResponse.json(json)
+  }
 }
 
 // PUT /api/app-settings
@@ -197,7 +279,13 @@ export async function PUT(req: NextRequest) {
       },
     })
     // §DECIMAL-FIX-D: gateDiscountLimit is Decimal
-    return NextResponse.json(serializeDecimals(updated))
+    // §SECURITY + §CACHE: strip pinHash from the response (same policy as
+    // GET) and refresh the per-business cache so subsequent GETs see the
+    // update immediately on this instance.
+    const { pinHash, ...safeUpdated } = updated
+    const json = serializeDecimals(safeUpdated) as Record<string, unknown>
+    settingsCache.set(business.id, { json, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS })
+    return NextResponse.json(json)
   } catch (e) {
     return apiError(e, "Request failed")
   }
