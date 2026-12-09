@@ -3,6 +3,168 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* ─── §IOS DESIGN SYSTEM (Batch 1) ──────────────────────────────────────────
+   iOS Human Interface Guidelines compliant design tokens.
+   Dark mode first, light mode compatible.
+   Performance: backdrop-blur ONLY on fixed/positioned surfaces (header, nav, modals, sheets).
+   NOT on scrolling cards/lists to avoid mobile scroll lag.
+   ──────────────────────────────────────────────────────────────────────────── */
+
+@theme inline {
+  /* iOS Semantic Radius */
+  --radius-ios-card: 16px;      /* rounded-2xl */
+  --radius-ios-sheet: 20px;     /* rounded-2xl for sheet containers */
+  --radius-ios-segmented: 12px; /* rounded-xl for segmented controls */
+  --radius-ios-input: 12px;     /* rounded-xl for inputs */
+  --radius-ios-button: 12px;    /* rounded-xl for buttons */
+
+  /* iOS Spacing */
+  --space-ios-card: 16px;       /* p-4 internal card padding */
+  --space-ios-card-gap: 12px;   /* gap-3 between cards */
+  --space-ios-section: 16px;    /* gap-4 between sections */
+  --space-ios-touch: 44px;      /* min 44x44 touch target */
+
+  /* iOS Colors (Theme-aware via CSS variables) */
+  --color-ios-card-bg: var(--card);
+  --color-ios-card-border: color-mix(in oklch, var(--foreground) 8%, transparent);
+  --color-ios-segmented-bg: var(--muted);
+  --color-ios-segmented-active: var(--primary);
+  --color-ios-segmented-text: var(--primary-foreground);
+  --color-ios-input-bg: color-mix(in oklch, var(--background) 60%, transparent);
+  --color-ios-input-border: color-mix(in oklch, var(--foreground) 10%, transparent);
+  --color-ios-input-focus: color-mix(in oklch, var(--primary) 30%, transparent);
+  --color-ios-glass-bg: color-mix(in oklch, var(--background) 72%, transparent);
+  --color-ios-glass-border: color-mix(in oklch, var(--foreground) 8%, transparent);
+  --color-ios-grabber: color-mix(in oklch, var(--foreground) 10%, transparent);
+  --color-ios-switch-on: var(--primary);
+  --color-ios-switch-off: color-mix(in oklch, var(--foreground) 20%, transparent);
+}
+
+/* Frosted Glass Utility (ONLY for fixed/positioned surfaces) */
+.ios-glass {
+  background: var(--color-ios-glass-bg);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--color-ios-glass-border);
+}
+
+/* iOS Card (NO backdrop-blur - for scrolling content) */
+.ios-card {
+  background: var(--color-ios-card-bg);
+  border: 1px solid var(--color-ios-card-border);
+  border-radius: var(--radius-ios-card);
+  padding: var(--space-ios-card);
+  box-shadow: 
+    0 1px 0 0 color-mix(in oklch, var(--foreground) 4%, transparent) inset,
+    0 2px 8px -2px color-mix(in oklch, var(--foreground) 0.15, transparent);
+}
+
+.ios-card-header {
+  border-bottom: 1px solid var(--color-ios-card-border);
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+}
+
+/* iOS Segmented Control */
+.ios-segmented {
+  display: flex;
+  background: var(--color-ios-segmented-bg);
+  border-radius: var(--radius-ios-segmented);
+  padding: 2px;
+}
+
+.ios-segmented-btn {
+  flex: 1;
+  padding: 8px 12px;
+  border-radius: calc(var(--radius-ios-segmented) - 2px);
+  font-size: 0.75rem; /* text-xs */
+  font-weight: 500;
+  transition: all 150ms ease;
+  min-height: var(--space-ios-touch);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+}
+
+.ios-segmented-btn[data-active="true"] {
+  background: var(--color-ios-segmented-active);
+  color: var(--color-ios-segmented-text);
+  box-shadow: 0 2px 4px -1px color-mix(in oklch, var(--primary) 40%, transparent);
+}
+
+/* iOS Input */
+.ios-input {
+  width: 100%;
+  height: 44px;
+  border-radius: var(--radius-ios-input);
+  background: var(--color-ios-input-bg);
+  border: 1px solid var(--color-ios-input-border);
+  padding: 0 12px;
+  font-size: 0.875rem;
+  outline: none;
+  transition: all 150ms ease;
+}
+
+.ios-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--color-ios-input-focus);
+}
+
+/* iOS Switch (44px touch target) */
+.ios-switch {
+  min-height: var(--space-ios-touch);
+  min-width: var(--space-ios-touch);
+}
+
+/* iOS Bottom Sheet */
+.ios-bottom-sheet {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 50;
+  background: color-mix(in oklch, var(--background) 95%, transparent);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-radius: var(--radius-ios-sheet) var(--radius-ios-sheet) 0 0;
+  border-top: 1px solid var(--color-ios-glass-border);
+  box-shadow: 0 -4px 24px -4px color-mix(in oklch, var(--foreground) 0.2, transparent);
+  padding-bottom: calc(env(safe-area-inset-bottom) + 16px);
+}
+
+.ios-grabber {
+  width: 40px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--color-ios-grabber);
+  margin: 12px auto 16px;
+}
+
+/* Tactile Feedback (iOS-style press) */
+.tactile {
+  transition: transform 75ms ease;
+}
+
+.tactile:active {
+  transform: scale(0.98);
+}
+
+/* iOS Modal Overlay */
+.ios-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: color-mix(in oklch, black 40%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+/* ============================================================================
+   ─── EXISTING STYLES (kept below) ───────────────────────────────────────────
+   ============================================================================ */
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -143,7 +305,7 @@
     0 8px 24px -4px oklch(0 0 0 / 0.3);
 }
 
-.dark button[class*="bg-primary"]:not([class*="hover\\:"]),
+.dark button[class*="bg-primary"]:not([class*="hover\:"]),
 .dark .bg-primary:not(.dark .bg-primary\/5) {
   box-shadow:
     0 0 0 1px oklch(0.7 0.15 152 / 0.4),

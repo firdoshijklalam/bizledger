@@ -81,6 +81,20 @@ function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
+/* ─── iOS Card (NO backdrop-blur — for scrolling content) ──────────────────
+   Uses .ios-card from globals.css: solid/translucent bg + hairline border,
+   rounded-2xl, 16px padding. Theme-aware via CSS variables.
+   ────────────────────────────────────────────────────────────────────────── */
+function IOSCard({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="ios-card"
+      className={cn("ios-card", className)}
+      {...props}
+    />
+  )
+}
+
 export {
   Card,
   CardHeader,
@@ -89,4 +103,5 @@ export {
   CardAction,
   CardDescription,
   CardContent,
+  IOSCard,
 }

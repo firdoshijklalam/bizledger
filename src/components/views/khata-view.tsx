@@ -239,19 +239,22 @@ export function KhataView() {
         />
       </div>
 
-      {/* Filter pills */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
-        {(['all', 'receivable', 'payable'] as const).map((f) => (
-          <button
-            key={f}
-            onClick={() => setKhataFilter(f)}
-            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium transition-all min-h-[36px] ${
-              khataFilter === f ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-            }`}
-          >
-            {f === 'all' ? t('khata.all') : f === 'receivable' ? t('khata.receivables') : t('khata.payables')}
+      // PRD Part 38 §3.2: Horizontal Grade Filter Bar
+      // §DYNAMIC-GRADES: Only render chips for grades that ACTUALLY EXIST
+      // in the current customer list. Hides empty grades to save UI space.
+      // §SUPPLIER-EXCLUSION: Grades are extracted from customers only.
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
+        <div className="ios-segmented flex-1 min-w-0" role="radiogroup" aria-label={t('khata.filter')}>
+          <button role="radio" aria-checked={khataFilter === 'all'} onClick={() => setKhataFilter('all')} className={`ios-segmented-btn ${khataFilter === 'all' ? 'data-[active]="true"' : ''}`}>
+            {t('khata.all')}
           </button>
-        ))}
+          <button role="radio" aria-checked={khataFilter === 'receivable'} onClick={() => setKhataFilter('receivable')} className={`ios-segmented-btn ${khataFilter === 'receivable' ? 'data-[active]="true"' : ''}`}>
+            {t('khata.receivables')}
+          </button>
+          <button role="radio" aria-checked={khataFilter === 'payable'} onClick={() => setKhataFilter('payable')} className={`ios-segmented-btn ${khataFilter === 'payable' ? 'data-[active]="true"' : ''}`}>
+            {t('khata.payables')}
+          </button>
+        </div>
         <div className="ml-auto text-xs text-muted-foreground shrink-0 pr-1">
           {filtered.length} {filtered.length === 1 ? 'party' : 'parties'}
         </div>
@@ -262,24 +265,16 @@ export function KhataView() {
           in the current customer list. Hides empty grades to save UI space.
           §SUPPLIER-EXCLUSION: Grades are extracted from customers only. */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
-        {['all', ...availableGrades].map((g) => (
-          <button
-            key={g}
-            onClick={() => setGradeFilter(g)}
-            className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all min-h-[30px] ${
-              effectiveGradeFilter === g
-                ? g === 'A' ? 'bg-emerald-500 text-white'
-                  : g === 'B' ? 'bg-teal-500 text-white'
-                  : g === 'C' ? 'bg-amber-500 text-white'
-                  : g === 'D' ? 'bg-orange-500 text-white'
-                  : g === 'E' ? 'bg-red-500 text-white'
-                  : 'bg-primary text-primary-foreground'
-                : 'bg-muted text-muted-foreground'
-            }`}
-          >
-            {g === 'all' ? 'All Grades' : `${g} Quality`}
+        <div className="ios-segmented flex-1 min-w-0" role="radiogroup" aria-label={t('khata.gradeFilter')}>
+          <button role="radio" aria-checked={effectiveGradeFilter === 'all'} onClick={() => setGradeFilter('all')} className={`ios-segmented-btn ${effectiveGradeFilter === 'all' ? 'data-[active]="true"' : ''}`}>
+            All Grades
           </button>
-        ))}
+          {availableGrades.map((g) => (
+            <button key={g} role="radio" aria-checked={effectiveGradeFilter === g} onClick={() => setGradeFilter(g)} className={`ios-segmented-btn ${effectiveGradeFilter === g ? 'data-[active]="true"' : ''}`}>
+              {g} Quality
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Party list */}

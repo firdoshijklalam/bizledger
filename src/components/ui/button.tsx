@@ -27,10 +27,15 @@ const buttonVariants = cva(
         lg: "h-10 rounded-md px-6 has-[>svg]:px-4",
         icon: "size-9",
       },
+      tactile: {
+        true: "active:scale-[0.98] transition-transform duration-75",
+        false: "",
+      },
     },
     defaultVariants: {
       variant: "default",
       size: "default",
+      tactile: false,
     },
   }
 )
@@ -39,18 +44,20 @@ function Button({
   className,
   variant,
   size,
+  tactile,
   asChild = false,
   ...props
 }: React.ComponentProps<"button"> &
   VariantProps<typeof buttonVariants> & {
     asChild?: boolean
+    tactile?: boolean
   }) {
   const Comp = asChild ? Slot : "button"
 
   return (
     <Comp
       data-slot="button"
-      className={cn(buttonVariants({ variant, size, className }))}
+      className={cn(buttonVariants({ variant, size, tactile, className }))}
       {...props}
     />
   )

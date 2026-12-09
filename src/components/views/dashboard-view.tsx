@@ -17,7 +17,7 @@ import {
   Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis, CartesianGrid,
   Bar, BarChart, Cell, Pie, PieChart, Line, LineChart as RechartsLineChart, ComposedChart, ReferenceLine,
 } from 'recharts'
-import { Card } from '@/components/ui/card'
+import { Card, IOSCard } from '@/components/ui/card'
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
 } from '@/components/ui/dropdown-menu'
@@ -894,15 +894,15 @@ export function DashboardView() {
                 // Positives keep the card color.
                 const valueColor = value < 0 ? 'text-red-600 dark:text-red-400 font-extrabold' : def.text
                 return (
-                  <motion.button key={config.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }} onClick={() => def.onClick({ range: '1d' })} aria-label={def.label} className="text-left focus:outline-none focus:ring-2 focus:ring-primary/30 rounded-2xl">
-                    <Card className={`p-4 ${def.bg} border-none hover:shadow-md transition-shadow h-full active:scale-[0.98] ring-1 ring-black/[0.04] dark:ring-white/[0.06]`}>
+                  <motion.button key={config.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }} onClick={() => def.onClick({ range: '1d' })} aria-label={def.label} className="text-left focus:outline-none focus:ring-2 focus:ring-primary/30 rounded-2xl tactile">
+                    <IOSCard className={`p-4 ${def.bg} border-none hover:shadow-md transition-shadow h-full ring-1 ring-black/[0.04] dark:ring-white/[0.06]`}>
                       <div className="flex items-start justify-between mb-2"><span className={`w-8 h-8 rounded-lg ${def.tint} text-white flex items-center justify-center`}><Icon className="w-4 h-4" /></span></div>
                       <p className="text-[11px] text-muted-foreground leading-tight mb-0.5">{def.label}</p>
                       <p className={`text-lg font-bold tabular tracking-tight ${valueColor}`}>
                         {value < 0 && <TrendingDown className="w-3.5 h-3.5 inline-block mr-0.5 -mt-1 align-middle" aria-hidden="true" />}
                         {formatted}
                       </p>
-                    </Card>
+                    </IOSCard>
                   </motion.button>
                 )
               })}
@@ -921,25 +921,33 @@ export function DashboardView() {
 
       case 'performanceChart':
         return (
-          <Card className="p-4 pb-16">
+          <IOSCard className="p-4 pb-16">
             <div className="flex items-center justify-between mb-2">
               <div>
                 <h3 className="text-sm font-semibold">{chartOptions.find((o) => o.id === chartType)?.label || 'Business Analytics'}</h3>
               </div>
               {chartType !== 'categories' && (
-                <div className="flex items-center gap-1 bg-muted rounded-lg p-0.5">
-                  <button onClick={() => setChartView('line')} className={`px-2 py-1 rounded-md transition-colors ${chartView === 'line' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'}`} aria-label="Line chart view"><LineChart className="w-4 h-4" /></button>
-                  <button onClick={() => setChartView('bar')} className={`px-2 py-1 rounded-md transition-colors ${chartView === 'bar' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground'}`} aria-label="Bar chart view"><BarChart3 className="w-4 h-4" /></button>
+                <div className="ios-segmented" role="radiogroup" aria-label="Chart view">
+                  <button role="radio" aria-checked={chartView === 'line'} onClick={() => setChartView('line')} className={`ios-segmented-btn ${chartView === 'line' ? 'data-[active]="true"' : ''}`} aria-label="Line chart view"><LineChart className="w-4 h-4" /></button>
+                  <button role="radio" aria-checked={chartView === 'bar'} onClick={() => setChartView('bar')} className={`ios-segmented-btn ${chartView === 'bar' ? 'data-[active]="true"' : ''}`} aria-label="Bar chart view"><BarChart3 className="w-4 h-4" /></button>
                 </div>
               )}
             </div>
             <div className="flex items-center gap-1.5 mb-3">
-              <select value={chartType} onChange={(e) => setChartType(e.target.value as ChartType)} className="text-xs bg-muted rounded-lg px-2 py-1.5 border-0 outline-none h-8 font-medium flex-1 min-w-0">
-                {chartOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-              </select>
-              <select value={timeRange} onChange={(e) => { const val = e.target.value as TimeRange; setTimeRange(val); if (val === 'custom') setShowCustomPicker(true) }} className="text-xs bg-muted rounded-lg px-2 py-1.5 border-0 outline-none h-8 font-medium shrink-0">
-                {DASHBOARD_RANGES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-              </select>
+              <div className="ios-segmented flex-1 min-w-0" role="radiogroup" aria-label="Chart type">
+                {chartOptions.map((o) => (
+                  <button key={o.id} role="radio" aria-checked={chartType === o.id} onClick={() => setChartType(o.id as ChartType)} className={`ios-segmented-btn ${chartType === o.id ? 'data-[active]="true"' : ''}`}>
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+              <div className="ios-segmented shrink-0" role="radiogroup" aria-label="Time range">
+                {DASHBOARD_RANGES.map((r) => (
+                  <button key={r.id} role="radio" aria-checked={timeRange === r.id} onClick={() => { setTimeRange(r.id); if (r.id === 'custom') setShowCustomPicker(true) }} className={`ios-segmented-btn ${timeRange === r.id ? 'data-[active]="true"' : ''}`}>
+                    {r.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* §P16-STEP3.8.1-MOVED: Custom Date Range panel — now INSIDE the chart
@@ -1166,7 +1174,7 @@ export function DashboardView() {
             {chartType === 'categories' && data.topCategories && data.topCategories.length > 0 && (
               <div className="mt-2 space-y-1">{data.topCategories.slice(0, 4).map((c, i) => (<div key={c.name} className="flex items-center gap-2 text-[11px]"><span className="w-2 h-2 rounded-full shrink-0" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} /><span className="flex-1 truncate">{c.name}</span><span className="font-semibold tabular">{formatCurrency(c.value, currency)}</span></div>))}</div>
             )}
-          </Card>
+          </IOSCard>
         )
 
       case 'customerQuality':
