@@ -565,6 +565,16 @@ model Invoice {
   // is unique. This allows Business A and Business B to independently use the
   // same saleOperationId without conflict (tenant-scoped idempotency).
   saleOperationId     String?
+  // §PHASE-B/HIGH-1.3: timestamp when this invoice was FIRST fully paid
+  // (status → 'paid'). NULL for unpaid/partial. Authoritative source for the
+  // A–E quality grade's avgPaymentDays — previously the grade calculator
+  // proxied "paid date" with Date.now() at recalc time, which inflated the
+  // average on every recalculation and made payment speed drift worse each
+  // day. Cleared back to NULL if a payment edit makes the invoice partial
+  // again; re-set to the NEW full-payment time when it returns to 'paid'.
+  // Legacy paid rows (created before this column) stay NULL — the grade
+  // calculator falls back to updatedAt as a one-time approximation.
+  paidAt              DateTime?
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 

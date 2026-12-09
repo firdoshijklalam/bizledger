@@ -541,26 +541,36 @@ async function main() {
   console.log('\nR. STATIC: Migration file contract (file read, NOT PostgreSQL execution)')
   {
     const fs = await import('fs')
+    // §REBASELINE-FIX: the original 2026-09-08 channel-preferences migration
+    // (and its one-time jsonb DML backfill) was consolidated into the
+    // canonical chain during the migration re-baseline — the table now
+    // lives in the idempotent heal migration (20261126060000), which uses
+    // CREATE TABLE IF NOT EXISTS instead of ON CONFLICT DML. The schema
+    // contract is verified against the CURRENT chain.
     const migrationSql = fs.readFileSync(
-      'prisma/migrations/20260908000000_add_notification_channel_preferences/migration.sql',
+      'prisma/migrations/20261126060000_heal_production_schema/migration.sql',
       'utf-8'
     )
 
-    assert(migrationSql.includes('CREATE TABLE "NotificationChannelPreference"'), 'R1: CREATE TABLE present')
-    assert(migrationSql.includes('CREATE UNIQUE INDEX "NotificationChannelPreference_businessId_key_key"'), 'R2: UNIQUE INDEX on (businessId, key)')
-    assert(migrationSql.includes('FOREIGN KEY'), 'R3: FK to Business')
+    assert(/CREATE TABLE IF NOT EXISTS "NotificationChannelPreference"/.test(migrationSql), 'R1: idempotent CREATE TABLE present')
+    assert(/CREATE UNIQUE INDEX IF NOT EXISTS "NotificationChannelPreference_businessId_key_key"/.test(migrationSql), 'R2: UNIQUE INDEX on (businessId, key)')
+    assert(migrationSql.includes('"NotificationChannelPreference" ADD CONSTRAINT "NotificationChannelPreference_businessId_fkey"'), 'R3: FK to Business')
     const sqlCode = migrationSql.split('\n').filter(l => !l.trim().startsWith('--')).join('\n')
     assert(!sqlCode.includes('gen_random_uuid'), 'R4: no gen_random_uuid in SQL code')
     // §PRECISE-TYPEOF-CHECK: 'typeof(' is a SQLite-only function. The substring
     // check must NOT false-positive on PostgreSQL's 'jsonb_typeof('. We strip
     // SQL comments first, then match 'typeof(' only when NOT preceded by
-    // 'jsonb_'. (jsonb_typeof() is a VALID PostgreSQL function used here.)
+    // 'jsonb_'. (jsonb_typeof() is a VALID PostgreSQL function.)
     const typeofMatches = sqlCode.match(/(?<!jsonb_)typeof\(/g)
     assert(typeofMatches === null, `R5: no standalone typeof() (SQLite-only) — found ${typeofMatches?.length ?? 0} matches`)
-    assert(migrationSql.includes('jsonb_typeof'), 'R5b: uses jsonb_typeof() (valid PostgreSQL function)')
-    assert(migrationSql.includes('jsonb_each_text'), 'R6: uses jsonb_each_text (PostgreSQL JSON)')
-    assert(migrationSql.includes('ON CONFLICT'), 'R7: uses ON CONFLICT (idempotent DML)')
-    assert(migrationSql.includes('CONTINUE'), 'R8: per-business exception handling')
+    // §REBASELINE-FIX: the one-time jsonb backfill (jsonb_typeof /
+    // jsonb_each_text / ON CONFLICT / CONTINUE) belonged to the retired
+    // migration and no longer exists in the canonical chain. The current
+    // chain's idempotency contract is IF NOT EXISTS DDL:
+    assert(migrationSql.includes('CREATE TABLE IF NOT EXISTS'), 'R6: heal migration uses idempotent IF NOT EXISTS DDL')
+    assert(migrationSql.includes('IF NOT EXISTS (SELECT 1 FROM pg_catalog'), 'R7: guarded constraint checks (no blind re-ADD)')
+    const lockToml = fs.readFileSync('prisma/migrations/migration_lock.toml', 'utf-8')
+    assert(lockToml.includes('postgresql'), 'R8: migration_lock.toml declares postgresql provider')
   }
 
   await cleanupTestBusiness()

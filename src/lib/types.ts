@@ -169,6 +169,9 @@ export interface Invoice {
   grandTotal: number
   amountPaid: number
   amountDue: number
+  // §PHASE-B/HIGH-1.3: when the invoice was FIRST fully paid (status → 'paid').
+  // null for unpaid/partial and legacy rows created before the column.
+  paidAt?: string | null
   paymentMode?: string | null
   notes?: string | null
   paymentLandingToken?: string | null

@@ -9,6 +9,65 @@
 import { db } from '@/lib/db'
 import type { QualityGrade } from '@/lib/types'
 
+// §PHASE-B/HIGH-1.3 (MEDIUM-1.4/1.5): shared invoice-filter + payment-speed
+// helpers. Exported PURE so the grading semantics are unit-testable without
+// a DB — recalculatePartyGrade (DB) delegates to these (single source of
+// truth for what a "gradeable sale" is and how days-to-pay is measured).
+
+/** Minimal invoice shape the grade math needs (works with Prisma rows too). */
+export interface GradeInvoiceLite {
+  status: string
+  type: string
+  createdAt: Date | string
+  updatedAt?: Date | string
+  paidAt?: Date | string | null
+}
+
+/**
+ * §MEDIUM-1.4/1.5: what counts toward a customer's quality grade.
+ *   - status !== 'void'    → voided invoices are fully contra-reversed; they
+ *                            must not inflate lifetime volume / discounts.
+ *   - type ∉ purchase/challan → purchases are SUPPLIER flows (paying a
+ *                            supplier fast says nothing about the customer's
+ *                            payment behaviour); challan is a delivery note
+ *                            with no revenue recognition.
+ * Sales ('sales') and retail ('retail') invoices only.
+ */
+export function filterGradeableSaleInvoices<T extends { status: string; type: string }>(
+  invoices: T[],
+): T[] {
+  return invoices.filter(
+    (i) => i.status !== 'void' && i.type !== 'purchase' && i.type !== 'challan'
+  )
+}
+
+/**
+ * §PHASE-B/HIGH-1.3: average days between invoice creation and FULL payment,
+ * measured with the authoritative Invoice.paidAt stamp.
+ *
+ *   - Only status === 'paid' invoices contribute (unpaid/partial have no
+ *     payment date — they are measured by the outstanding-ratio signal).
+ *   - paidAt present  → exact days (createdAt → paidAt).
+ *   - paidAt NULL (legacy rows created before the column) → ONE-TIME
+ *     approximation using updatedAt (last row modification) instead of the
+ *     OLD Date.now() proxy, which inflated the average on EVERY recalc and
+ *     made payment speed drift worse the longer the shop ran.
+ *   - Returns null when no paid invoices exist ("no data" — graded as the
+ *     neutral mid-score by scoreToGrade).
+ */
+export function computeAvgPaymentDays(invoices: GradeInvoiceLite[]): number | null {
+  const paidInvoices = invoices.filter((i) => i.status === 'paid')
+  if (paidInvoices.length === 0) return null
+  const totalDays = paidInvoices.reduce((s, inv) => {
+    const created = new Date(inv.createdAt).getTime()
+    const paidAtMs = inv.paidAt != null ? new Date(inv.paidAt).getTime() : null
+    const updatedAtMs = inv.updatedAt != null ? new Date(inv.updatedAt).getTime() : null
+    const paidMs = paidAtMs ?? updatedAtMs ?? created
+    return s + Math.max(0, (paidMs - created) / 86400000)
+  }, 0)
+  return totalDays / paidInvoices.length
+}
+
 interface GradeInput {
   avgPaymentDays: number | null
   outstandingRatio: number // 0..1
@@ -98,7 +157,7 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
   const party = await db.party.findUnique({
     where: { id: partyId },
     include: {
-      invoices: { select: { createdAt: true, amountPaid: true, grandTotal: true, status: true, discountAmount: true, subtotal: true, paymentMode: true } },
+      invoices: { select: { createdAt: true, updatedAt: true, paidAt: true, type: true, amountPaid: true, grandTotal: true, status: true, discountAmount: true, subtotal: true } },
       transactions: { select: { id: true, amount: true, type: true, createdAt: true } },
     },
   })
@@ -118,24 +177,26 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
 
   const txCount = party.transactions.length
 
-  // Payment speed: average days between invoice creation and full payment (only paid invoices)
-  const paidInvoices = party.invoices.filter((i) => i.status === 'paid' && i.amountPaid >= i.grandTotal)
-  const avgPaymentDays = paidInvoices.length > 0
-    ? paidInvoices.reduce((s, inv) => {
-        const created = new Date(inv.createdAt).getTime()
-        // Use updatedAt as proxy for payment date if not available; otherwise treat as paid today
-        const paid = Date.now()
-        return s + Math.max(0, (paid - created) / 86400000)
-      }, 0) / paidInvoices.length
-    : null
+  // §MEDIUM-1.4/1.5 + HIGH-1.3: grading considers only REAL, non-void SALE
+  // invoices (sales/retail) — void (contra-reversed), purchase (supplier
+  // flow) and challan (delivery note) rows are excluded from payment speed,
+  // lifetime volume AND discount behaviour.
+  const saleInvoices = filterGradeableSaleInvoices(party.invoices)
 
-  // Outstanding ratio: |balance| / lifetime total volume
-  const lifetimeTotal = party.invoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.abs(party.openingBalance.toNumber())
+  // §PHASE-B/HIGH-1.3: payment speed now measures createdAt → paidAt (the
+  // authoritative full-payment stamp). Legacy rows without paidAt fall back
+  // to updatedAt — see computeAvgPaymentDays for why that replaced the old
+  // Date.now() proxy.
+  const avgPaymentDays = computeAvgPaymentDays(saleInvoices)
+
+  // Outstanding ratio: |balance| / lifetime SALES volume (excludes void,
+  // purchase, challan invoices — they never were customer sales)
+  const lifetimeTotal = saleInvoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.abs(party.openingBalance.toNumber())
   const outstandingRatio = lifetimeTotal > 0 ? Math.abs(party.balance.toNumber()) / lifetimeTotal : 0
 
-  // Avg discount % across invoices
-  const avgDiscountPct = party.invoices.length > 0
-    ? (party.invoices.reduce((s, i) => s + (i.subtotal.toNumber() > 0 ? (i.discountAmount.toNumber() / i.subtotal.toNumber()) * 100 : 0), 0) / party.invoices.length)
+  // Avg discount % across gradeable sale invoices only
+  const avgDiscountPct = saleInvoices.length > 0
+    ? (saleInvoices.reduce((s, i) => s + (i.subtotal.toNumber() > 0 ? (i.discountAmount.toNumber() / i.subtotal.toNumber()) * 100 : 0), 0) / saleInvoices.length)
     : party.avgDiscountPct
 
   const result = scoreToGrade(avgPaymentDays, outstandingRatio, avgDiscountPct, txCount)

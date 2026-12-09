@@ -7,7 +7,7 @@ import type { DashboardStats, Party, Product } from '@/lib/types'
 import { formatCurrency, formatDate, formatChartAxisValue, GRADE_META, timeAgo } from '@/lib/utils'
 import {
   TrendingUp, TrendingDown, Wallet, Heart, AlertTriangle, Package,
-  ArrowUpRight, ArrowDownRight, ArrowLeftRight, Users, Receipt, ChevronRight,
+  ArrowUpRight, ArrowDownRight, ArrowLeftRight, Users, Receipt, ChevronRight, Clock,
   BarChart3, LineChart, X, Loader2, Calendar,
   MapPin, Phone, Building2, ShieldCheck, Store, Settings, Camera,
   FileText, Boxes, LayoutGrid, Check, UserPlus, Truck, Zap,
@@ -105,6 +105,11 @@ interface ExtendedDashboardStats extends DashboardStats {
   // rangeGrossProfit CAN BE NEGATIVE (Net Revenue − COGS).
   rangeGrossProfit?: number
   rangeNetProfit?: number
+  // §PHASE-B/HIGH-4.2: Cash vs Credit sales split for the selected range —
+  // cashSales = SUM(amountPaid) (cash at sale time, walk-in included),
+  // creditSales = SUM(amountDue) (udhaar extended → receivable).
+  rangeCashSales?: number
+  rangeCreditSales?: number
   // §HEALTH-BREAKDOWN (Phase 5 D4 fix): Decomposed health score components
   // from the dashboard API. Used by Reports P&L view's Health Breakdown
   // section so the user can see WHAT contributes to the score.
@@ -637,6 +642,17 @@ export function DashboardView() {
     { id: 'totalSales', label: 'Total Sales (incl. GST)', icon: Wallet, tint: 'bg-amber-500', bg: 'bg-amber-50 dark:bg-amber-950/30', text: 'text-emerald-700 dark:text-emerald-300', description: 'Sales for selected period (incl. GST) — SUM(grandTotal)', recommended: true, isTimeMetric: true, defaultRange: '1d',
       valueExtractor: (d) => d?.rangeSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
       onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },
+    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split — two dedicated cards.
+    // cashSales = SUM(amountPaid) — money realized AT sale time;
+    // creditSales = SUM(amountDue) — udhaar extended (lands in receivable).
+    // Opt-in cards (not default) so existing layouts stay unchanged; enable
+    // from the card-customization sheet.
+    { id: 'cashSales', label: 'Cash Sales', icon: Wallet, tint: 'bg-teal-500', bg: 'bg-teal-50 dark:bg-teal-950/30', text: 'text-teal-700 dark:text-teal-300', description: 'Sales paid at sale time (SUM amountPaid) — walk-in cash included', isTimeMetric: true, defaultRange: '1d',
+      valueExtractor: (d) => d?.rangeCashSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
+      onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },
+    { id: 'creditSales', label: 'Credit Sales (udhaar)', icon: Clock, tint: 'bg-amber-500', bg: 'bg-amber-50 dark:bg-amber-950/30', text: 'text-amber-700 dark:text-amber-300', description: 'Credit extended at sale time (SUM amountDue) — becomes receivable', isTimeMetric: true, defaultRange: '1d',
+      valueExtractor: (d) => d?.rangeCreditSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
+      onClick: (ctx) => { saveScrollPos('dashboard'); setKhataFilter('receivable'); setActiveView('khata') } },
     { id: 'totalCollection', label: 'Total Collection', icon: ArrowDownRight, tint: 'bg-teal-500', bg: 'bg-teal-50 dark:bg-teal-950/30', text: 'text-emerald-700 dark:text-emerald-300', description: 'Collections for selected period', recommended: true, isTimeMetric: true, defaultRange: '1d',
       valueExtractor: (d) => d?.rangeCollection ?? 0, formatValue: (v, c) => formatCurrency(v, c),
       onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },

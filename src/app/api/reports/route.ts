@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { computeRangeBounds, type DashboardRange } from '@/lib/date-ranges'
+import { computeSalesMixAmounts } from '@/lib/sales-mix'
 
 // §VERCEL-LIMIT: Allow up to 30s for report aggregation across many invoices/items
 export const maxDuration = 30
@@ -136,6 +137,9 @@ export async function GET(req: NextRequest) {
     // 3. §DB-AGGREGATE: Sales invoice totals (revenue, discount, gst) —
     // pushes SUM to SQL instead of loading all invoices into memory.
     // Only non-voided sales/retail invoices contribute to revenue.
+    // §PHASE-B/HIGH-4.2: amountPaid + amountDue sums feed the Cash vs
+    // Credit sales split (same formula as computeSalesMixAmounts — kept
+    // in SQL here for performance; the pure helper is the contract).
     db.invoice.aggregate({
       where: {
         businessId: business.id,
@@ -147,7 +151,10 @@ export async function GET(req: NextRequest) {
         subtotal: true,
         discountAmount: true,
         gstAmount: true,
+        amountPaid: true,
+        amountDue: true,
       },
+      _count: true,
     }),
 
     // 4. §COGS-ITEMS: Invoice items for COGS calculation — only fetches
@@ -288,6 +295,20 @@ export async function GET(req: NextRequest) {
   const totalGst = salesAgg._sum.gstAmount?.toNumber() ?? 0
   const totalDiscount = salesAgg._sum.discountAmount?.toNumber() ?? 0
 
+  // §PHASE-B/HIGH-4.2: CASH vs CREDIT sales mix — cash = what was paid at
+  // sale time (SUM amountPaid), credit = the credit extended (SUM amountDue).
+  // Cross-checked against the pure contract helper so SQL and semantics can
+  // never drift apart.
+  const salesMixCount = salesAgg._count ?? 0
+  const salesMixFromAgg = computeSalesMixAmounts([
+    { amountPaid: salesAgg._sum.amountPaid?.toNumber() ?? 0, amountDue: salesAgg._sum.amountDue?.toNumber() ?? 0 },
+  ])
+  const salesMix = {
+    cashSales: salesMixFromAgg.cashSales,
+    creditSales: salesMixFromAgg.creditSales,
+    invoiceCount: salesMixCount,
+  }
+
   // §NET-REVENUE: Total Sales (subtotal) − Discounts Given.
   const netRevenue = totalRevenue - totalDiscount
 
@@ -409,6 +430,9 @@ export async function GET(req: NextRequest) {
       expense: totalExpense,
       netProfit,
       gst: totalGst,
+      // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (Vyapar-style) — the
+      // P&L view renders these as distinct rows under Total Sales.
+      salesMix,
       // §P16-STEP2: COGS accuracy disclosure — how many items used authoritative
       // snapshot vs LEGACY FALLBACK (current product price). Frontend can show
       // a warning if legacyCogsCount > 0 (historical COGS is approximate).

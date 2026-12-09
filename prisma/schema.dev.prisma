@@ -459,6 +459,10 @@ model Invoice {
   // §P16-STEP3.8.1: NO standalone @unique — only composite (businessId, saleOperationId).
   // Tenant-scoped: Business A and Business B can independently reuse the same saleOperationId.
   saleOperationId String?
+  // §PHASE-B/HIGH-1.3: timestamp when this invoice was FIRST fully paid —
+  // mirrors prisma/schema.prisma (see the production schema for the full
+  // rationale: authoritative avgPaymentDays for A–E grading).
+  paidAt          DateTime?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 

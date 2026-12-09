@@ -456,3 +456,200 @@ async function runAccrualTransaction(params: {
 
   return { accrued: true, event: result.event, cycle: result.cycle }
 }
+
+// ════════════════════════════════════════════════════════════════════════
+// §PHASE-B/HIGH-5.2: VOID REWARD REVERSAL
+//
+// PROBLEM: voiding an invoice reversed stock + party balance + the contra
+// transaction (Phase A), but the CustomerRewardEvent (PROFIT_ACCRUAL) that
+// this invoice contributed to the party's reward cycle stayed — voided
+// sales kept inflating the reward progress forever (reward drift).
+//
+// REVERSAL CONTRACT (safe under concurrency):
+//   1. Find the PROFIT_ACCRUAL event by (businessId, sourceInvoiceId).
+//   2. IDEMPOTENCY GATE — deleteMany FIRST, and only the transaction whose
+//      delete matched 1 row decrements the cycle. Two concurrent reversals
+//      (void + cron race) serialize on the row lock: the loser's deleteMany
+//      matches 0 rows and skips the decrement. Running it twice after the
+//      event is gone is a no-op.
+//   3. Cycle decrement: accumulatedProfit -= event.amount (atomic SQL
+//      decrement — same lost-update protection as accrual's increment).
+//   4. UNLOCK REVERT: if the cycle is still UNLOCKED (reward NOT yet given)
+//      AND the post-reversal accumulated profit is back below the threshold,
+//      flip UNLOCKED → ACTIVE (guarded updateMany) and remove the cycle's
+//      REWARD_UNLOCKED event. The next eligible accrual can unlock it again.
+//      A REWARDED cycle is NEVER reverted — the reward was physically given;
+//      the ledger stays honest by letting accumulatedProfit go negative.
+//   5. OUTBOX CANCEL: any not-yet-processed RewardAccrualOutbox row for the
+//      invoice is terminal-closed (COMPLETED) so the cron never accrues a
+//      voided invoice later. (PROCESSING rows are left alone — the accrual's
+//      own eligibility filter rejects void invoices.)
+// ════════════════════════════════════════════════════════════════════════
+
+export interface RewardReversalPlanInput {
+  /** The PROFIT_ACCRUAL event's amount (profit that was accrued). */
+  eventAmount: number
+  /** Cycle status: ACTIVE | UNLOCKED | REWARDED. */
+  cycleStatus: string
+  /** Cycle's current accumulatedProfit. */
+  cycleAccumulated: number
+  /** Cycle's threshold snapshot. */
+  cycleThreshold: number
+  /** Whether a REWARD_GIVEN event exists for this cycle. */
+  rewardGivenExists: boolean
+}
+
+export interface RewardReversalPlan {
+  /** How much to decrement accumulatedProfit by (the event's amount). */
+  decrementAmount: number
+  /** Whether to flip UNLOCKED → ACTIVE (reward not yet given + back under threshold). */
+  revertUnlock: boolean
+  /** Whether to delete the cycle's REWARD_UNLOCKED event (only when reverting). */
+  deleteUnlockEvent: boolean
+  /** Post-reversal accumulatedProfit (for logging/display). */
+  newAccumulated: number
+}
+
+/**
+ * PURE decision helper — unit-tested, no DB access. The executor
+ * (reverseInvoiceRewardAccrual) follows this plan exactly.
+ */
+export function planRewardReversal(input: RewardReversalPlanInput): RewardReversalPlan {
+  const newAccumulated =
+    Math.round((input.cycleAccumulated - input.eventAmount) * 100) / 100
+  const revertUnlock =
+    input.cycleStatus === 'UNLOCKED' &&
+    !input.rewardGivenExists &&
+    newAccumulated < input.cycleThreshold
+  return {
+    decrementAmount: input.eventAmount,
+    revertUnlock,
+    deleteUnlockEvent: revertUnlock,
+    newAccumulated,
+  }
+}
+
+export interface RewardReversalResult {
+  /** true when a PROFIT_ACCRUAL event was found AND removed by THIS call. */
+  reversed: boolean
+  /** The affected cycle (when known), for logging. */
+  cycleId: string | null
+  /** true when a pending/failed outbox row was terminal-closed. */
+  outboxCancelled: boolean
+}
+
+/** §INTERNAL: the reversal body — runs on the given transaction client. */
+async function runRewardReversal(
+  tx: Prisma.TransactionClient,
+  businessId: string,
+  invoiceId: string,
+): Promise<RewardReversalResult> {
+  // 1. Find this invoice's PROFIT_ACCRUAL event.
+  const event = await tx.customerRewardEvent.findFirst({
+    where: { businessId, sourceInvoiceId: invoiceId, eventType: 'PROFIT_ACCRUAL' },
+    select: { id: true, cycleId: true, amount: true, eventType: true },
+  })
+
+  // 2. OUTBOX CANCEL — terminal-close any un-processed work row so the cron
+  //    can never accrue a voided invoice (void-before-accrual race window).
+  //    PROCESSING rows are excluded: the cron's own eligibility filter
+  //    (status != 'void') rejects them and completes the row itself.
+  const outboxCancel = await tx.rewardAccrualOutbox.updateMany({
+    where: { invoiceId, status: { in: ['PENDING', 'FAILED', 'PERMANENTLY_FAILED'] } },
+    data: {
+      status: 'COMPLETED',
+      completedAt: new Date(),
+      processingStartedAt: null,
+      claimToken: null,
+      lastError: 'Invoice voided — accrual cancelled (§PHASE-B/HIGH-5.2)',
+    },
+  })
+  const outboxCancelled = outboxCancel.count > 0
+
+  if (!event) {
+    // No accrual exists (walk-in/purchase invoice, or accrual never ran).
+    return { reversed: false, cycleId: null, outboxCancelled }
+  }
+
+  // 3. IDEMPOTENCY GATE — deleteMany FIRST. Only the transaction that
+  //    actually deletes the row performs the decrement; a concurrent (or
+  //    repeated) reversal sees count === 0 and becomes a no-op.
+  const del = await tx.customerRewardEvent.deleteMany({
+    where: { id: event.id, eventType: 'PROFIT_ACCRUAL' },
+  })
+  if (del.count !== 1) {
+    return { reversed: false, cycleId: event.cycleId, outboxCancelled }
+  }
+
+  const amount = event.amount.toNumber()
+
+  // 4. Cycle state + plan.
+  const cycle = await tx.customerRewardCycle.findUnique({
+    where: { id: event.cycleId },
+  })
+  if (!cycle) {
+    // Orphan event (cycle deleted) — removing the event IS the reversal.
+    return { reversed: true, cycleId: event.cycleId, outboxCancelled }
+  }
+  const rewardGiven = await tx.customerRewardEvent.findFirst({
+    where: { cycleId: cycle.id, eventType: 'REWARD_GIVEN' },
+    select: { id: true },
+  })
+  const plan = planRewardReversal({
+    eventAmount: amount,
+    cycleStatus: cycle.status,
+    cycleAccumulated: cycle.accumulatedProfit.toNumber(),
+    cycleThreshold: cycle.threshold.toNumber(),
+    rewardGivenExists: !!rewardGiven,
+  })
+
+  // 5. ATOMIC DECREMENT (same lost-update protection as accrual's increment).
+  await tx.customerRewardCycle.update({
+    where: { id: cycle.id },
+    data: { accumulatedProfit: { decrement: plan.decrementAmount } },
+  })
+
+  // 6. GUARDED unlock revert — only this transaction may flip UNLOCKED →
+  //    ACTIVE; a concurrent winner's flip makes the updateMany match 0.
+  if (plan.revertUnlock) {
+    const flip = await tx.customerRewardCycle.updateMany({
+      where: { id: cycle.id, status: 'UNLOCKED' },
+      data: { status: 'ACTIVE', unlockedAt: null },
+    })
+    if (flip.count === 1) {
+      // The unlock "un-happened" for this cycle — remove its event so the
+      // reward timeline does not show an unlock that no longer holds.
+      await tx.customerRewardEvent.deleteMany({
+        where: { cycleId: cycle.id, eventType: 'REWARD_UNLOCKED' },
+      })
+    }
+  }
+
+  return { reversed: true, cycleId: cycle.id, outboxCancelled }
+}
+
+/**
+ * §PHASE-B/HIGH-5.2: reverse the reward accrual of a (being-)voided invoice.
+ *
+ * Safe to call:
+ *   - INSIDE the void $transaction (pass `tx`) — atomic with the void itself.
+ *   - AGAIN after commit (no tx) — idempotent no-op when the event is gone;
+ *     this closes the tiny race where the outbox cron accrued the invoice
+ *     while the void transaction was in flight.
+ *   - MULTIPLE times concurrently — the deleteMany-first gate serializes.
+ *
+ * NEVER reverses a REWARDED cycle's status (the reward was physically given);
+ * the profit ledger stays honest by letting accumulatedProfit go negative.
+ */
+export async function reverseInvoiceRewardAccrual(
+  businessId: string,
+  invoiceId: string,
+  tx?: Prisma.TransactionClient,
+): Promise<RewardReversalResult> {
+  if (tx) {
+    return runRewardReversal(tx, businessId, invoiceId)
+  }
+  return db.$transaction((t) => runRewardReversal(t, businessId, invoiceId), {
+    timeout: 30000,
+  })
+}

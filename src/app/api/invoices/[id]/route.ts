@@ -6,6 +6,7 @@ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { requireRole } from '@/lib/auth/session'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { normalizeStock } from '@/lib/stock-engine'
+import { reverseInvoiceRewardAccrual } from '@/lib/rewards'
 
 // GET /api/invoices/[id]
 // Security: verifies the invoice belongs to the current business.
@@ -96,6 +97,17 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       updateData.amountPaid = paid
       updateData.amountDue = due
       updateData.status = due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid'
+      // §PHASE-B/HIGH-1.3: paidAt lifecycle —
+      //   unpaid/partial → paid : stamp NOW (first full payment);
+      //   paid → paid          : KEEP the original stamp (payment edits that
+      //                          stay fully paid must not re-stamp);
+      //   paid → partial/unpaid: CLEAR (the invoice no longer qualifies for
+      //                          payment-speed grading while not fully paid).
+      const prevDue = existing.amountDue.toNumber()
+      updateData.paidAt =
+        due <= 0
+          ? (prevDue <= 0 && existing.paidAt ? existing.paidAt : new Date())
+          : null
     }
 
     // Non-financial edits (deliveryStatus, notes, …) — plain update.
@@ -242,6 +254,11 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 //   - Credit sale (amountDue = grandTotal): full reversal
 //   - Partial cash (amountDue < grandTotal): only the due portion reversed
 //   - Full cash (amountDue = 0): no balance change (was never owed)
+//
+// §PHASE-B/HIGH-5.2: the invoice's CustomerRewardEvent (PROFIT_ACCRUAL) is
+// reversed INSIDE the same $transaction (event removed + cycle profit
+// decremented + unlock reverted when safe + outbox row terminal-closed),
+// and a post-commit idempotent sweep closes the void-vs-cron accrual race.
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   // §RBAC: Require OWNER or ADMIN before performing any reversal logic.
   const roleCheck = await requireRole(['OWNER', 'ADMIN'])
@@ -373,14 +390,38 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
         })
       }
 
-      // 4. Mark invoice as void (soft delete — keeps record for audit)
+      // 4. §PHASE-B/HIGH-5.2: reverse the reward accrual ATOMICALLY with the
+      //    void — event removed (deleteMany-first idempotent gate), cycle
+      //    profit decremented, UNLOCKED→ACTIVE reverted when the reward has
+      //    NOT been given and the cycle falls back under threshold, and the
+      //    reward-outbox row terminal-closed so the cron never accrues a
+      //    voided invoice. Errors roll the whole void back — money integrity
+      //    first (we never commit a void while its reward profit remains).
+      const rewardReversal = await reverseInvoiceRewardAccrual(
+        business.id,
+        invoice.id,
+        tx,
+      )
+
+      // 5. Mark invoice as void (soft delete — keeps record for audit)
       const updated = await tx.invoice.update({
         where: { id: invoice.id },
         data: { status: 'void' },
       })
 
-      return updated
+      return { invoice: updated, rewardReversal }
     })
+
+    // §PHASE-B/HIGH-5.2 RACE-SWEEP: if the outbox cron accrued this invoice
+    // while the void transaction was in flight (committed between our find
+    // and our commit — or exactly at commit), the in-tx reversal missed it.
+    // One idempotent post-commit pass catches that window: if no event
+    // exists it is a no-op (deleteMany-first gate). Fire-and-forget —
+    // non-fatal by design (the sweep itself is safe to retry on the next cron
+    // beat's reconciliation only if an event exists; see reward-reconciliation).
+    reverseInvoiceRewardAccrual(business.id, invoice.id).catch((e) =>
+      console.error('Post-void reward reversal sweep failed (non-fatal):', e)
+    )
 
     // 5. Trigger grade recalculation (fire-and-forget, outside transaction)
     if (invoice.partyId) {
@@ -394,10 +435,23 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       entityType: ENTITY_TYPES.INVOICE,
       entityId: invoice.id,
       description: `Invoice ${invoice.invoiceNumber} voided (₹${invoice.grandTotal})`,
-      metadata: JSON.stringify({ invoiceNumber: invoice.invoiceNumber, grandTotal: invoice.grandTotal, partyId: invoice.partyId }),
+      metadata: JSON.stringify({
+        invoiceNumber: invoice.invoiceNumber,
+        grandTotal: invoice.grandTotal,
+        partyId: invoice.partyId,
+        // §PHASE-B/HIGH-5.2: reward reversal outcome for the audit trail
+        rewardReversed: voided.rewardReversal?.reversed === true,
+        rewardCycleId: voided.rewardReversal?.cycleId ?? null,
+        rewardOutboxCancelled: voided.rewardReversal?.outboxCancelled === true,
+      }),
     })
 
-    return NextResponse.json(serializeDecimals({ ok: true, invoice: voided }))
+    return NextResponse.json(serializeDecimals({
+      ok: true,
+      invoice: voided.invoice,
+      // §PHASE-B/HIGH-5.2: reward reversal outcome (for observability/tests)
+      rewardReversal: voided.rewardReversal,
+    }))
   } catch (e: any) {
     return apiError(e, "Void failed")
   }

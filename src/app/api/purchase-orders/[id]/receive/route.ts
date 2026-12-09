@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
+import { computeWeightedAveragePrice, effectiveBulkUnits } from '@/lib/stock-engine'
 
 // /api/purchase-orders/[id]/receive — mark PO as received and restock items.
 // Security: verifies the PO belongs to the current business.
@@ -52,8 +53,30 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
             where: { id: it.matchedProductId, businessId: business.id },
           })
           if (product) {
-            await tx.product.update({ where: { id: it.matchedProductId }, data: { stock: { increment: it.quantity } } })
-            restocked.push({ productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId })
+            // §PHASE-B/HIGH-3.2: moving WEIGHTED-AVERAGE purchase price.
+            // New-price stock no longer leaves the product's cost basis
+            // stale — Reports P&L + invoice COGS snapshots stay accurate.
+            // Valuation weight counts the loose pool too (cut-open bags are
+            // not free): effectiveBulkUnits = bulk + loose/conversionFactor.
+            const unitsBefore = effectiveBulkUnits(product as any)
+            const newAvgPrice = computeWeightedAveragePrice({
+              currentQty: unitsBefore,
+              currentPrice: product.purchasePrice.toNumber(),
+              incomingQty: it.quantity,
+              incomingPrice: it.unitPrice.toNumber(),
+            })
+            const priceChanged = newAvgPrice !== product.purchasePrice.toNumber()
+            await tx.product.update({
+              where: { id: it.matchedProductId },
+              data: {
+                stock: { increment: it.quantity },
+                ...(priceChanged ? { purchasePrice: newAvgPrice } : {}),
+              },
+            })
+            restocked.push({
+              productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId,
+              ...(priceChanged ? { newPurchasePrice: newAvgPrice } : {}),
+            })
           }
         } else {
           const p = await tx.product.create({ data: { businessId: business.id, name: it.productName, category: it.category, purchasePrice: it.unitPrice, salePrice: it.unitPrice, stock: it.quantity, supplierId: po.supplierId } })

@@ -9,7 +9,7 @@ import { toNumber } from '@/lib/numeric'
 import { motion } from 'framer-motion'
 import {
   FileText, FileSpreadsheet, Printer, TrendingUp, TrendingDown,
-  IndianRupee, Users, Package, BarChart3, AlertCircle, Receipt,
+  IndianRupee, Users, Package, BarChart3, AlertCircle, Receipt, Wallet, Clock,
   Megaphone, Medal, ShoppingCart, Gift, Bell, Ban, ChevronDown, ChevronUp,
   X, Heart, Star,
 } from 'lucide-react'
@@ -44,6 +44,10 @@ interface ReportData {
     authoritativeIndirectExpenses?: number
     legacyIndirectExpenses?: number
     cogsAccuracy?: { snapshotItems: number; legacyFallbackItems: number; isApproximate: boolean }
+    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (Vyapar-style) —
+    // cashSales = paid at sale time (SUM amountPaid), creditSales = credit
+    // extended (SUM amountDue), invoiceCount = gradeable sales invoices.
+    salesMix?: { cashSales: number; creditSales: number; invoiceCount: number }
   }
   gst: { totalGst: number; breakdown: Array<{ rate: number; taxable: number; gst: number }> }
   partyLedger: Array<{ id: string; name: string; type: string; grade: string; balance: number; phone?: string | null; purchaseVolume?: number }>
@@ -611,6 +615,29 @@ export function ReportsView() {
                     = Net Profit
                     Numbers add up/subtract visibly so shopkeepers trust the math. */}
                 <Row icon={TrendingUp} label="Total Sales (Gross)" value={formatCurrency(data.profitLoss.revenue, currency)} color="text-emerald-600" />
+                {/* §PHASE-B/HIGH-4.2: Cash vs Credit sales split — the SAME
+                    revenue, separated by HOW it was realized. Cash = paid at
+                    sale time; Credit = udhaar extended (becomes receivable). */}
+                {data.profitLoss.salesMix && (
+                  <div className="pl-6 space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-muted-foreground">
+                        <Wallet className="w-3 h-3 text-teal-600" aria-hidden /> Cash Sales
+                      </span>
+                      <span className="tabular font-semibold text-teal-700 dark:text-teal-300">
+                        {formatCurrency(data.profitLoss.salesMix.cashSales, currency)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-muted-foreground">
+                        <Clock className="w-3 h-3 text-amber-600" aria-hidden /> Credit Sales (udhaar)
+                      </span>
+                      <span className="tabular font-semibold text-amber-700 dark:text-amber-300">
+                        {formatCurrency(data.profitLoss.salesMix.creditSales, currency)}
+                      </span>
+                    </div>
+                  </div>
+                )}
                 <Row icon={IndianRupee} label="Less: Discounts Given" value={`− ${formatCurrency(data.profitLoss.discount, currency)}`} color="text-purple-600" />
                 <div className="pt-2 border-t border-dashed border-border">
                   <Row icon={TrendingUp} label="Net Revenue" value={formatCurrency(data.profitLoss.netRevenue, currency)} color="text-emerald-600" bold />

@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { requireRole } from '@/lib/auth/session'
+import { computeWeightedAveragePrice, effectiveBulkUnits } from '@/lib/stock-engine'
 
 // POST /api/products/[id]/restock — quick stock increment
 // Security: verifies the product belongs to the current business.
@@ -21,6 +22,17 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (!addQty || addQty <= 0) {
       return NextResponse.json({ error: 'Invalid quantity' }, { status: 400 })
     }
+    // §PHASE-B/HIGH-3.2: OPTIONAL per-unit purchase price for the incoming
+    // goods. When provided (> 0), the product's purchasePrice becomes the
+    // moving WEIGHTED AVERAGE of what is on hand vs what is arriving — so
+    // P&L / COGS keep tracking the real blended cost. Omitted → stock-only
+    // increment, price untouched (backward compatible).
+    const rawPrice = body.purchasePrice
+    const incomingPrice: number | null =
+      rawPrice === undefined || rawPrice === null || rawPrice === '' ? null : Number(rawPrice)
+    if (incomingPrice !== null && (!Number.isFinite(incomingPrice) || incomingPrice < 0)) {
+      return NextResponse.json({ error: 'Invalid purchasePrice: must be a non-negative number' }, { status: 400 })
+    }
 
     // Multi-tenant isolation: get current business, verify ownership
     const business = await getCurrentBusiness()
@@ -35,9 +47,26 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: 'Product not found in your business' }, { status: 404 })
     }
 
+    // §PHASE-B/HIGH-3.2: blend the price only when the caller sent one.
+    // Valuation weight = effectiveBulkUnits (loose pool included).
+    let newPurchasePrice: number | undefined
+    if (incomingPrice !== null && incomingPrice > 0) {
+      newPurchasePrice = computeWeightedAveragePrice({
+        currentQty: effectiveBulkUnits(existing as any),
+        currentPrice: existing.purchasePrice.toNumber(),
+        incomingQty: addQty,
+        incomingPrice,
+      })
+    }
+
     const updated = await db.product.update({
       where: { id },
-      data: { stock: { increment: addQty } },
+      data: {
+        stock: { increment: addQty },
+        ...(newPurchasePrice !== undefined && newPurchasePrice !== existing.purchasePrice.toNumber()
+          ? { purchasePrice: newPurchasePrice }
+          : {}),
+      },
     })
 
     // §AUDIT-LOG: Log the restock action
@@ -46,8 +75,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       action: AUDIT_ACTIONS.RESTOCK,
       entityType: ENTITY_TYPES.PRODUCT,
       entityId: id,
-      description: `Restocked ${existing.name}: +${addQty} ${existing.unit} (was ${existing.stock}, now ${updated.stock})`,
-      metadata: JSON.stringify({ productId: id, productName: existing.name, addedQty: addQty, oldStock: existing.stock, newStock: updated.stock }),
+      description: `Restocked ${existing.name}: +${addQty} ${existing.unit} (was ${existing.stock}, now ${updated.stock})${newPurchasePrice !== undefined ? `; purchasePrice → ₹${newPurchasePrice} (weighted avg)` : ''}`,
+      metadata: JSON.stringify({ productId: id, productName: existing.name, addedQty: addQty, oldStock: existing.stock, newStock: updated.stock, incomingPrice, newPurchasePrice: newPurchasePrice ?? null }),
     })
 
     // §STOCK-MOVEMENT: Record the stock movement for audit trail

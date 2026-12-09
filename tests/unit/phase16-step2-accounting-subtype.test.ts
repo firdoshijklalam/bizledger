@@ -185,27 +185,36 @@ async function main() {
       'schema.dev.prisma: Transaction.source is nullable String?')
     assert(schemaDevSrc.includes('purchasePriceSnapshot Decimal?'),
       'schema.dev.prisma: InvoiceItem.purchasePriceSnapshot is nullable Decimal?')
-    // Verify migration SQL exists
-    const migrationSql = fs.readFileSync('prisma/migrations/20260830000000_add_accounting_subtype_snapshot/migration.sql', 'utf8')
-    assert(migrationSql.includes('ALTER TABLE "Transaction" ADD COLUMN "transactionSubtype" TEXT'),
-      'Migration SQL: ADD COLUMN transactionSubtype TEXT')
-    assert(migrationSql.includes('ALTER TABLE "Transaction" ADD COLUMN "source" TEXT'),
-      'Migration SQL: ADD COLUMN source TEXT')
-    assert(migrationSql.includes('ALTER TABLE "InvoiceItem" ADD COLUMN "purchasePriceSnapshot" DECIMAL(18,2)'),
-      'Migration SQL: ADD COLUMN purchasePriceSnapshot DECIMAL(18,2)')
-    // Verify NO DROP / NOT NULL / destructive in the ALTER statements
-    assert(!migrationSql.includes('DROP'),
-      'Migration SQL: no DROP statements')
-    assert(!migrationSql.includes('DELETE'),
-      'Migration SQL: no DELETE statements')
-    assert(!migrationSql.includes('TRUNCATE'),
-      'Migration SQL: no TRUNCATE statements')
-    // The migration SQL comment contains "no NOT NULL" as documentation.
-    // The actual ALTER statements must not contain NOT NULL — verify that:
+    // §REBASELINE-FIX: the original 2026-08-30 snapshot migration was
+    // consolidated into the canonical single-baseline
+    // (20261115000000_rebaseline_base) during the migration-chain re-baseline
+    // (commit 0d75f36/1c303e6) — its ALTER TABLE ADD COLUMN statements became
+    // inline columns of the baseline's CREATE TABLE definitions. The contract
+    // is verified against the CURRENT canonical chain instead.
+    const migrationSql = fs.readFileSync('prisma/migrations/20261115000000_rebaseline_base/migration.sql', 'utf8')
+    assert(migrationSql.includes('"transactionSubtype" TEXT'),
+      'Baseline SQL: Transaction.transactionSubtype TEXT column present')
+    assert(migrationSql.includes('"source" TEXT'),
+      'Baseline SQL: Transaction.source TEXT column present')
+    assert(migrationSql.includes('"purchasePriceSnapshot" DECIMAL(18,2)'),
+      'Baseline SQL: InvoiceItem.purchasePriceSnapshot DECIMAL(18,2) column present')
+    // Verify NO destructive DDL in the baseline. NOTE: "ON DELETE CASCADE"
+    // inside FK clauses is NOT a destructive statement (it is FK referential
+    // action) — so the check matches DML 'DELETE FROM' and DDL DROP/TRUNCATE
+    // keywords, not the bare substrings.
+    const sqlNoComments = migrationSql.split('\n').filter(l => !l.trim().startsWith('--')).join('\n')
+    assert(!/\bDROP\s+(TABLE|COLUMN|INDEX|CONSTRAINT|SCHEMA)\b/i.test(sqlNoComments),
+      'Baseline SQL: no DROP statements')
+    assert(!/\bDELETE\s+FROM\b/i.test(sqlNoComments),
+      'Baseline SQL: no DELETE FROM statements')
+    assert(!/\bTRUNCATE\b/i.test(sqlNoComments),
+      'Baseline SQL: no TRUNCATE statements')
+    // The baseline's ALTER TABLE statements are FK-constraint additions only —
+    // none of them may redefine a column as NOT NULL.
     const alterLines = migrationSql.split('\n').filter(l => l.trim().startsWith('ALTER TABLE'))
     const hasNotNull = alterLines.some(l => l.toUpperCase().includes('NOT NULL'))
     assert(!hasNotNull,
-      'Migration SQL: ALTER TABLE statements do not contain NOT NULL')
+      'Baseline SQL: ALTER TABLE statements do not contain NOT NULL')
   }
 
   // ═══════════════════════════════════════════════════════════════════════

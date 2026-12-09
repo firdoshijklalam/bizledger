@@ -95,7 +95,13 @@ export async function POST(req: NextRequest) {
         balance: openingBalance,
         openingBalance,
         qualityGrade: body.qualityGrade || 'B',
-        creditLimit: body.creditLimit ? Number(body.creditLimit) : null,
+        // §PHASE-B/MEDIUM-1.6: tri-state creditLimit — 0 means "no credit
+        // allowed" and must NOT be coerced to null (= unlimited). Only map
+        // null/undefined/"" to null (limit cleared).
+        creditLimit:
+          body.creditLimit === undefined || body.creditLimit === null || body.creditLimit === ''
+            ? null
+            : Number(body.creditLimit),
         address: body.address || null,
         gstin: body.gstin || null,
         notes: body.notes || null,

@@ -61,7 +61,10 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
       setGrade(existing.qualityGrade as QualityGrade)
       setOpeningBalance(String(Math.abs(existing.openingBalance)))
       setBalanceType(existing.openingBalance >= 0 ? 'receivable' : 'payable')
-      setCreditLimit(existing.creditLimit ? String(existing.creditLimit) : '')
+      // §PHASE-B/MEDIUM-1.6: `String(0)` must survive round-trip — the old
+      // `existing.creditLimit ? ... : ''` rendered 0 as empty, so saving
+      // re-sent null and silently converted "no credit allowed" to unlimited.
+      setCreditLimit(existing.creditLimit != null ? String(existing.creditLimit) : '')
       setAddress(existing.address || '')
       setGstin(existing.gstin || '')
       setNotes(existing.notes || '')
@@ -91,7 +94,9 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
         qualityGrade: grade,
         openingBalance: signedBalance,
         balance: signedBalance,
-        creditLimit: creditLimit ? Number(creditLimit) : null,
+        // §PHASE-B/MEDIUM-1.6: send 0 when the merchant typed 0 (explicit
+        // zero-credit limit); only empty input means "no limit" (null).
+        creditLimit: creditLimit === '' ? null : Number(creditLimit),
         address: address.trim(),
         gstin: gstin.trim(),
         notes: notes.trim(),

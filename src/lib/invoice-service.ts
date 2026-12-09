@@ -4,6 +4,8 @@ import { generateToken, generateInvoiceNumber } from '@/lib/utils'
 import { recalculatePartyGrade } from '@/lib/grade-calculator'
 import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { hasEnoughLooseStock, getTotalInSubUnits, processLooseSale, type ProductStock } from '@/lib/stock-engine'
+import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
+import { shouldRecordWalkInCashSale, WALK_IN_CASH_SALE_SUBTYPE } from '@/lib/sales-mix'
 
 // §P16-STEP3.8.1: Per-business async mutex for serializing invoice creation.
 //
@@ -386,6 +388,29 @@ export async function createInvoice(body: any, business: { id: string }): Promis
     if (!party) {
       throw new InvoiceValidationError('Party not found or does not belong to your business')
     }
+    // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT (fast path — re-verified
+    // inside the $transaction below for race safety). Only SALES extend
+    // credit: the extra exposure is `amountDue − overpayment` (Phase-A
+    // convention — an overpaying customer extends NO credit, the excess is an
+    // advance we owe back). creditLimit == null → no limit configured → never
+    // blocks; creditLimit == 0 → explicit "no credit allowed" → any credit sale
+    // is blocked (MEDIUM-1.6 fixed 0 silently becoming null/unlimited).
+    // body.overrideCreditLimit === true lets the merchant explicitly force the
+    // sale through (mirrors Vyapar's confirm-and-override prompt).
+    if (!isPurchase) {
+      const preOverpay = Math.max(0, amountPaid - grandTotal)
+      const preNetCredit = Math.max(0, amountDue - preOverpay)
+      const preCheck = checkCreditLimitExposure({
+        currentBalance: party.balance.toNumber(),
+        additionalExposure: preNetCredit,
+        creditLimit: party.creditLimit?.toNumber() ?? null,
+      })
+      if (preCheck.blocked && body.overrideCreditLimit !== true) {
+        throw new InvoiceValidationError(
+          creditLimitErrorMessage({ partyName: party.name, operation: 'this credit sale' }, preCheck, preNetCredit)
+        )
+      }
+    }
   }
 
   // §ATOMIC-TRANSACTION: All database operations (invoice creation, stock update,
@@ -459,6 +484,11 @@ export async function createInvoice(body: any, business: { id: string }): Promis
           saleOperationId,
           amountPaid,
           amountDue,
+          // §PHASE-B/HIGH-1.3: a fully-paid invoice records WHEN it was paid —
+          // the authoritative timestamp the A–E grade's avgPaymentDays uses.
+          // (Previously the grade calculator proxied Date.now() at recalc
+          // time — the "days to pay" grew every day the grade recalculated.)
+          paidAt: status === 'paid' ? new Date() : null,
           paymentMode: body.paymentMode || null,
           notes: body.notes || null,
           paymentLandingToken: generateToken(),
@@ -567,6 +597,30 @@ export async function createInvoice(body: any, business: { id: string }): Promis
       //              an advance WE hold with them)
       const overpayment = Math.max(0, amountPaid - grandTotal)
       if (body.partyId) {
+        // §PHASE-B/HIGH-1.2: race-safe re-verification INSIDE the transaction.
+        // The fast-path check above raced against concurrent invoices/payments
+        // that changed the balance since; the authoritative decision uses the
+        // fresh row. Throwing here rolls back the ENTIRE invoice — no stock,
+        // no balance, no transactions are mutated when the limit is exceeded.
+        if (!isPurchase) {
+          const netCredit = Math.max(0, amountDue - overpayment)
+          const freshParty = await tx.party.findFirst({
+            where: { id: body.partyId, businessId: business.id },
+            select: { name: true, balance: true, creditLimit: true },
+          })
+          if (freshParty) {
+            const txCheck = checkCreditLimitExposure({
+              currentBalance: freshParty.balance.toNumber(),
+              additionalExposure: netCredit,
+              creditLimit: freshParty.creditLimit?.toNumber() ?? null,
+            })
+            if (txCheck.blocked && body.overrideCreditLimit !== true) {
+              throw new InvoiceValidationError(
+                creditLimitErrorMessage({ partyName: freshParty.name, operation: 'this credit sale' }, txCheck, netCredit)
+              )
+            }
+          }
+        }
         const balanceDelta = isPurchase
           ? overpayment - amountDue
           : amountDue - overpayment
@@ -710,6 +764,36 @@ export async function createInvoice(body: any, business: { id: string }): Promis
             },
           })
         }
+      }
+
+      // §PHASE-B/HIGH-4.2: WALK-IN CASH CAPTURE. A regular POS walk-in sale
+      // (no party) previously created NO Transaction row — the cash in the
+      // drawer was invisible to the EOD Day Summary collections and the
+      // Dashboard Cash-In trend. Now every walk-in sale with cash received
+      // records a 'walk_in_cash_sale' credit row (inside the SAME
+      // $transaction — atomic with the invoice). SalePad walk-ins are
+      // excluded: that path already writes its own 'Cash Sale' ledger row
+      // (double-capture guard). Challan/purchase invoices never apply.
+      if (shouldRecordWalkInCashSale({
+        isPurchase,
+        invoiceType,
+        partyId: body.partyId ?? null,
+        salePadMode: body.salePadMode,
+        amountPaid,
+      })) {
+        await tx.transaction.create({
+          data: {
+            businessId: business.id,
+            partyId: null,
+            type: 'credit',
+            amount: amountPaid,
+            description: `Walk-in sale ${invoiceNumber} — cash portion`,
+            category: 'Cash Sale',
+            invoiceId: inv.id,
+            transactionSubtype: WALK_IN_CASH_SALE_SUBTYPE,
+            source: 'invoice',
+          },
+        })
       }
 
       // §STEP7-REWARD-OUTBOX: create the durable reward-accrual work record

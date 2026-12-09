@@ -4,6 +4,7 @@ import { generateSearchTags } from '@/lib/transliteration'
 import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { processOutboxRowForInvoice } from '@/lib/reward-outbox'
+import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
 
 /**
  * PATCH /api/customer-orders/[id]/status — update order status.
@@ -75,7 +76,15 @@ export async function PATCH(
       ...updated,
       items: updated.items ? JSON.parse(updated.items) : [],
     }))
-  } catch (e) {
+  } catch (e: any) {
+    // §PHASE-B/HIGH-1.2: credit-limit rejection from syncCompletedOrder's
+    // in-transaction guard → surface as 400 (client decision needed), not 500.
+    if (String(e?.message || '').startsWith('CREDIT_LIMIT_EXCEEDED')) {
+      return NextResponse.json(
+        { error: String(e.message).replace('CREDIT_LIMIT_EXCEEDED: ', '') },
+        { status: 400 }
+      )
+    }
     console.error('Order status update error:', e)
     return apiError(e, "Request failed")
   }
@@ -193,6 +202,29 @@ async function syncCompletedOrder(order: any, businessId: string) {
     // For COD (credit): customer owes us → balance increases.
     // For Prepaid: customer already paid → balance stays the same.
     if (!isPrepaid) {
+      // §PHASE-B/HIGH-1.2: COD is a full-credit sale — enforce the party's
+      // credit limit (fresh read INSIDE the transaction). Blocked → throw,
+      // which rolls back the whole completion; the order stays in its
+      // previous status and the merchant sees the reason. Null limit never
+      // blocks; limit 0 blocks any COD order.
+      const freshParty = await tx.party.findFirst({
+        where: { id: party.id, businessId },
+        select: { name: true, balance: true, creditLimit: true },
+      })
+      if (freshParty) {
+        const codAmount = order.grandTotal.toNumber()
+        const codCheck = checkCreditLimitExposure({
+          currentBalance: freshParty.balance.toNumber(),
+          additionalExposure: codAmount,
+          creditLimit: freshParty.creditLimit?.toNumber() ?? null,
+        })
+        if (codCheck.blocked) {
+          throw new Error(
+            'CREDIT_LIMIT_EXCEEDED: ' +
+              creditLimitErrorMessage({ partyName: freshParty.name, operation: 'this COD online order' }, codCheck, codAmount)
+          )
+        }
+      }
       await tx.party.update({
         where: { id: party.id },
         data: { balance: { increment: order.grandTotal } },

@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { computeRangeBounds, calendarMonthStartIST, calendarTodayStartIST, computeBuckets, type DashboardRange } from '@/lib/date-ranges'
+import { computeSalesMixAmounts } from '@/lib/sales-mix'
 
 // GET /api/dashboard?range=1d|2d|3d|5d|7d|1m|3m|6m|1y|custom&startDate=...&endDate=...
 //
@@ -172,9 +173,13 @@ export async function GET(req: NextRequest) {
       //   range_sales        = SUM(grandTotal) — what customer paid (incl. GST, after discount)
       //   range_net_revenue  = SUM(subtotal - discountAmount) — pre-tax, post-discount
       // Total Sales card shows range_sales; Total Revenue card shows range_net_revenue.
+      // §PHASE-B/HIGH-4.2: range_cash_sales / range_credit_sales split the
+      // sales into cash-at-sale-time (SUM amountPaid) vs credit extended
+      // (SUM amountDue) — same formula as computeSalesMixAmounts.
       db.$queryRaw<Array<{
         today_sales: bigint; monthly_sales: bigint; range_sales: bigint;
         range_net_revenue: bigint; range_discount: bigint;
+        range_cash_sales: bigint; range_credit_sales: bigint;
         total_count: bigint; paid_count: bigint
       }>>`
         SELECT
@@ -183,6 +188,8 @@ export async function GET(req: NextRequest) {
           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "grandTotal" ELSE 0 END), 0) AS range_sales,
           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "subtotal" - "discountAmount" ELSE 0 END), 0) AS range_net_revenue,
           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "discountAmount" ELSE 0 END), 0) AS range_discount,
+          COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "amountPaid" ELSE 0 END), 0) AS range_cash_sales,
+          COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "amountDue" ELSE 0 END), 0) AS range_credit_sales,
           COUNT(*) AS total_count,
           COUNT(CASE WHEN status = 'paid' THEN 1 END) AS paid_count
         FROM "Invoice"
@@ -197,6 +204,8 @@ export async function GET(req: NextRequest) {
       //   - credit_sale (receivable, not cash received)
       //   - sale_invoice (revenue, not a cash-in transaction type)
       //   - any other non-cash credit event
+      // §PHASE-B/HIGH-4.2: walk_in_cash_sale ADDED — walk-in POS cash was
+      // previously invisible to Cash-In (no Transaction row existed).
       // Legacy NULL-subtype credit rows are separated into legacy_collection_sum
       // for disclosure (not counted as authoritative Cash Collected).
       // §P16-VERIFY-3 (Option C): expense_sum SEPARATES authoritative OpEx from
@@ -211,7 +220,7 @@ export async function GET(req: NextRequest) {
       }>>`
         SELECT
           COALESCE(SUM(CASE WHEN type = 'credit' AND "transactionSubtype" IN (
-            'manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid'
+            'manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'
           ) THEN amount ELSE 0 END), 0) AS collection_sum,
           COALESCE(SUM(CASE WHEN type = 'credit' AND "transactionSubtype" IS NULL THEN amount ELSE 0 END), 0) AS legacy_collection_sum,
           COALESCE(SUM(CASE
@@ -227,7 +236,7 @@ export async function GET(req: NextRequest) {
       // §LIST-QUERIES: Top debtors + recent transactions + chart trend data
       db.party.findMany({ where: { ...bizWhere, balance: { gt: 0 } }, select: { id: true, name: true, balance: true, qualityGrade: true }, orderBy: { balance: 'desc' }, take: 5 }),
       db.transaction.findMany({ where: bizWhere, select: { id: true, type: true, amount: true, createdAt: true, balanceAfter: true, partyId: true, invoiceId: true, party: { select: { id: true, name: true, balance: true, openingBalance: true } } }, orderBy: { createdAt: 'desc' }, take: 8 }),
-      db.invoice.findMany({ where: { ...voidExclude, createdAt: { gte: rangeStart, lte: rangeEnd } }, select: { grandTotal: true, subtotal: true, discountAmount: true, createdAt: true, paymentMode: true, partyId: true, party: { select: { name: true } }, items: { select: { productId: true, name: true, total: true, quantity: true, purchasePriceSnapshot: true } } }, orderBy: { createdAt: 'asc' } }),
+      db.invoice.findMany({ where: { ...voidExclude, createdAt: { gte: rangeStart, lte: rangeEnd } }, select: { grandTotal: true, subtotal: true, discountAmount: true, amountPaid: true, amountDue: true, createdAt: true, paymentMode: true, partyId: true, party: { select: { name: true } }, items: { select: { productId: true, name: true, total: true, quantity: true, purchasePriceSnapshot: true } } }, orderBy: { createdAt: 'asc' } }),
       db.transaction.findMany({ where: rangeTxnWhere, select: { amount: true, createdAt: true, type: true, invoiceId: true, transactionSubtype: true }, orderBy: { createdAt: 'asc' } }),
     ])
 
@@ -254,6 +263,11 @@ export async function GET(req: NextRequest) {
     // includes GST and is net of discounts). Used by Total Revenue card.
     const rangeNetRevenue = num(inv?.range_net_revenue)
     const rangeDiscount = num(inv?.range_discount)
+    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (range-level) — cash =
+    // SUM(amountPaid), credit = SUM(amountDue). Backs the new dashboard
+    // cards + the trend bucket fields below.
+    const rangeCashSales = num(inv?.range_cash_sales)
+    const rangeCreditSales = num(inv?.range_credit_sales)
     const invoiceCount = num(inv?.total_count)
     const rangeCollection = num(txn?.collection_sum)
     // §P16-VERIFY-2: Legacy collection = NULL-subtype credit rows (not authoritative cash-in)
@@ -329,6 +343,8 @@ export async function GET(req: NextRequest) {
       netRevenue: number; cogs: number; grossProfit: number; operatingExpense: number;
       netProfit: number; netProfitVal: number; netLossVal: number;
       cashIn: number; cashOut: number;
+      // §PHASE-B/HIGH-4.2: cash/credit sales per bucket
+      cashSales: number; creditSales: number;
       // §P16-STEP3.1-FIX-B: Legacy OpEx per bucket (disclosed separately, NOT in operatingExpense)
       legacyOpEx: number;
     }> = []
@@ -392,7 +408,9 @@ export async function GET(req: NextRequest) {
       // §P16-VERIFY-2 (Option A): Chart collected now ONLY counts authoritative
       // cash-in subtypes. Explicitly EXCLUDES online_order_cod, credit_sale,
       // sale_invoice, and legacy NULL-subtype credit rows. Matches card SQL.
-      const CASH_IN_SUBTYPES = ['manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid'] as const
+      // §PHASE-B/HIGH-4.2: walk_in_cash_sale added — walk-in POS cash now
+      // counts as cash-in (mirrors the card SQL list).
+      const CASH_IN_SUBTYPES = ['manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'] as const
       const collected = dayTxns
         .filter((t) => t.type === 'credit' && CASH_IN_SUBTYPES.includes(t.transactionSubtype as any))
         .reduce((s, t) => s + num(t.amount), 0)
@@ -403,9 +421,18 @@ export async function GET(req: NextRequest) {
       const cashOut = dayTxns
         .filter((t) => t.type === 'debit' && CASH_OUT_SUBTYPES.includes(t.transactionSubtype as any))
         .reduce((s, t) => s + num(t.amount), 0)
-      const creditGiven = dayInvoices
-        .filter((inv) => inv.paymentMode === 'credit')
-        .reduce((s, inv) => s + num(inv.grandTotal), 0)
+      // §PHASE-B/HIGH-4.2: cash/credit sales split per bucket — cash =
+      // amountPaid at sale time, credit = amountDue (the credit extended).
+      const bucketMix = computeSalesMixAmounts(
+        dayInvoices.map((inv) => ({ amountPaid: num(inv.amountPaid), amountDue: num(inv.amountDue) }))
+      )
+      const cashSales = bucketMix.cashSales
+      const creditSales = bucketMix.creditSales
+      // §PHASE-B/HIGH-4.2 FIX: creditGiven previously used the unreliable
+      // paymentMode === 'credit' label heuristic (paymentMode is a display
+      // label, rarely 'credit'); it now measures ACTUAL credit extended =
+      // SUM(amountDue) — the same number as creditSales.
+      const creditGiven = creditSales
 
       // §P16-STEP3: True accounting profit
       const grossProfit = netRevenue - cogs
@@ -431,6 +458,9 @@ export async function GET(req: NextRequest) {
         netLossVal,
         cashIn,
         cashOut,
+        // §PHASE-B/HIGH-4.2: cash/credit sales split per bucket
+        cashSales,
+        creditSales,
         // §P16-STEP3.1-FIX-B: Legacy OpEx per bucket (disclosed separately in UI)
         legacyOpEx: bucketLegacyOpEx,
       })
@@ -533,6 +563,12 @@ export async function GET(req: NextRequest) {
       rangeNetRevenue,
       rangeDiscount,
       rangeCollection,
+      // §PHASE-B/HIGH-4.2: Cash vs Credit sales split for the selected range —
+      // cashSales = SUM(amountPaid) (cash at sale time), creditSales =
+      // SUM(amountDue) (credit extended). Distinct from rangeCollection
+      // (which counts payments received, including LATER collections).
+      rangeCashSales,
+      rangeCreditSales,
       // §P16-VERIFY-2: Legacy collection = NULL-subtype credit rows (not authoritative cash-in).
       // Disclosed separately so the difference is NOT hidden. Card shows rangeCollection (authoritative).
       legacyCollection,

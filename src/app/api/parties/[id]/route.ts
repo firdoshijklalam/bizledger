@@ -79,7 +79,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     if (body.name !== undefined && (!body.name || typeof body.name !== 'string' || body.name.trim().length === 0)) {
       return NextResponse.json({ error: 'Party name cannot be empty' }, { status: 400 })
     }
-    if (body.creditLimit !== undefined && body.creditLimit !== null) {
+    if (body.creditLimit !== undefined && body.creditLimit !== null && body.creditLimit !== '') {
       const cl = Number(body.creditLimit)
       if (isNaN(cl) || cl < 0) return NextResponse.json({ error: 'Credit limit cannot be negative' }, { status: 400 })
     }
@@ -94,7 +94,19 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         name: body.name !== undefined ? body.name.trim() : undefined,
         phone: body.phone,
         type: body.type,
-        creditLimit: body.creditLimit ? Number(body.creditLimit) : null,
+        // §PHASE-B/MEDIUM-1.6: tri-state creditLimit — preserve explicit 0
+        // ("no credit allowed") instead of coercing it to null (unlimited),
+        // and only touch the column when the client actually sent it:
+        //   undefined → leave unchanged (previously EVERY PUT without
+        //               creditLimit silently WIPED it to null)
+        //   null/""  → clear the limit
+        //   0        → explicit zero-credit limit (blocks all credit sales)
+        creditLimit:
+          body.creditLimit === undefined
+            ? undefined
+            : body.creditLimit === null || body.creditLimit === ''
+              ? null
+              : Number(body.creditLimit),
         address: body.address,
         gstin: body.gstin,
         notes: body.notes,

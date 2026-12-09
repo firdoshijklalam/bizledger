@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { recalculatePartyGrade } from '@/lib/grade-calculator'
 import { generateToken, generateInvoiceNumber } from '@/lib/utils'
+import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
 import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 
@@ -114,10 +115,30 @@ export async function POST(req: NextRequest) {
       // customer_collection (existing receivable) from customer_advance (no receivable).
       const party = await db.party.findFirst({
         where: { id: partyId, businessId: business.id },
-        select: { id: true, type: true, balance: true },
+        select: { id: true, type: true, balance: true, name: true, creditLimit: true },
       })
       if (party) {
         partyExists = true
+        // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT for khata entries — a
+        // DEBIT is the khata operation that RAISES what the party owes us
+        // (udhaar / goods given), so it is guarded like a credit sale. A debit
+        // that merely settles a supplier payable (balance stays ≤ 0) passes
+        // naturally via the formula. creditLimit == null → no limit;
+        // creditLimit == 0 → any new exposure blocked. body.overrideCreditLimit
+        // === true lets the merchant force the entry (Vyapar-style override).
+        if (body.type === 'debit') {
+          const debitCheck = checkCreditLimitExposure({
+            currentBalance: party.balance.toNumber(),
+            additionalExposure: amount,
+            creditLimit: party.creditLimit?.toNumber() ?? null,
+          })
+          if (debitCheck.blocked && body.overrideCreditLimit !== true) {
+            return NextResponse.json(
+              { error: creditLimitErrorMessage({ partyName: party.name, operation: 'this debit entry' }, debitCheck, amount) },
+              { status: 400 }
+            )
+          }
+        }
         // §P16-STEP2: Classify subtype based on party type + balance + transaction type.
         const partyType = party.type // 'customer' | 'supplier' | 'both'
         const balanceBefore = party.balance.toNumber() // +ve = receivable, -ve = payable

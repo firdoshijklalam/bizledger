@@ -39,6 +39,9 @@ export function ProductProfile({ productId }: { productId: string }) {
   const [showDelete, setShowDelete] = useState(false)
   const [showRestock, setShowRestock] = useState(false)
   const [restockQty, setRestockQty] = useState('')
+  // §PHASE-B/HIGH-3.2: optional per-unit purchase price for the incoming
+  // goods — when set, the backend blends it into a moving weighted average.
+  const [restockPrice, setRestockPrice] = useState('')
   const [showCompare, setShowCompare] = useState(false)
   const [show3DStudio, setShow3DStudio] = useState(false)
 
@@ -83,15 +86,31 @@ export function ProductProfile({ productId }: { productId: string }) {
       toast.error('Enter a valid quantity')
       return
     }
+    // §PHASE-B/HIGH-3.2: send the price only when the merchant typed one —
+    // empty input keeps the old behaviour (stock-only increment).
+    const priceNum = restockPrice === '' ? null : Number(restockPrice)
+    if (priceNum !== null && (!Number.isFinite(priceNum) || priceNum < 0)) {
+      toast.error('Enter a valid purchase price')
+      return
+    }
     try {
       const res = await fetch(`/api/products/${productId}/restock`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ quantity: qty }),
+        body: JSON.stringify({ quantity: qty, ...(priceNum !== null ? { purchasePrice: priceNum } : {}) }),
       })
-      if (!res.ok) throw new Error('Restock failed')
+      if (!res.ok) {
+        const err = await res.json().catch(() => null)
+        throw new Error(err?.error || 'Restock failed')
+      }
+      const result = await res.json()
       toast.success(`Added ${qty} ${product.unit} to stock`)
+      // §PHASE-B/HIGH-3.2: surface the blended price when it changed.
+      if (result?.product?.purchasePrice !== undefined && result.product.purchasePrice !== product.purchasePrice) {
+        toast.info(`Purchase price updated to ${formatCurrency(result.product.purchasePrice, currency)} (weighted average)`)
+      }
       setRestockQty('')
+      setRestockPrice('')
       setShowRestock(false)
       refetch()
       triggerRefresh()
@@ -321,6 +340,22 @@ export function ProductProfile({ productId }: { productId: string }) {
                   </button>
                 ))}
               </div>
+            </div>
+            {/* §PHASE-B/HIGH-3.2: optional purchase price for the incoming
+                goods — blended into a moving weighted average on the server. */}
+            <div className="space-y-1.5">
+              <Label className="text-xs">
+                Purchase price / {product.unit}
+                <span className="text-muted-foreground font-normal"> (optional — updates as weighted average)</span>
+              </Label>
+              <Input
+                value={restockPrice}
+                onChange={(e) => setRestockPrice(e.target.value)}
+                className="h-11 tabular"
+                inputMode="decimal"
+                placeholder={`current ${formatCurrency(product.purchasePrice, currency)}`}
+                aria-label="Purchase price per unit for the incoming stock"
+              />
             </div>
             {restockQty && Number(restockQty) > 0 && (
               <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 text-sm text-center">
