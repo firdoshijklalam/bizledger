@@ -376,24 +376,29 @@ export function computeGstRangeDates(
   customStart: string,
   customEnd: string
 ): { start: string; end: string } {
-  const now = new Date()
-  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+  // §PHASE-A/HIGH-4.1: GST presets must use IST "today" — the app targets
+  // Indian shopkeepers. Between 00:00–05:30 IST, UTC "today" is still
+  // YESTERDAY, which put GST month/quarter presets on the wrong day (and,
+  // on the 1st of a month, the wrong MONTH). Compute the preset boundaries
+  // against the IST calendar.
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+  const today = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()))
 
   switch (range) {
     case 'month': {
-      const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+      const start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 1))
       return { start: start.toISOString().split('T')[0], end: today.toISOString().split('T')[0] }
     }
     case 'last_month': {
       // §LAST-MONTH: Full previous calendar month
-      const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1))
-      const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)) // last day of previous month
+      const start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth() - 1, 1))
+      const end = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 0)) // last day of previous month
       return { start: start.toISOString().split('T')[0], end: end.toISOString().split('T')[0] }
     }
     case 'quarter': {
       // §QUARTER: Current calendar quarter (Q1=Jan-Mar, Q2=Apr-Jun, etc.)
-      const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3
-      const start = new Date(Date.UTC(now.getUTCFullYear(), quarterStartMonth, 1))
+      const quarterStartMonth = Math.floor(istNow.getUTCMonth() / 3) * 3
+      const start = new Date(Date.UTC(istNow.getUTCFullYear(), quarterStartMonth, 1))
       return { start: start.toISOString().split('T')[0], end: today.toISOString().split('T')[0] }
     }
     case 'custom':

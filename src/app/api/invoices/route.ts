@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { after, NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { createInvoice, InvoiceValidationError } from '@/lib/invoice-service'
@@ -130,45 +130,42 @@ export async function POST(req: NextRequest) {
     // §NOTIFICATION-SALE: Call the extracted core function (same logic, testable)
     const saleNotificationCreated = await createSaleNotification(business.id, invoice)
 
-    // §STEP7-REWARD-OUTBOX: durable post-commit processing. Replaces the old
-    // fire-and-forget accrueCustomerRewardFromInvoice(...).catch(console.error).
-    //
-    // The outbox row was created atomically INSIDE createInvoice's
-    // $transaction (src/lib/invoice-service.ts). This call invokes
-    // processOutboxRowForInvoice which:
-    //   1. finds the outbox row (already committed with the invoice)
-    //   2. invokes accrueCustomerRewardFromInvoice (idempotent by sourceInvoiceId)
-    //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
-    //
-    // §NON-FATAL: if this fails, the sale remains committed. The outbox row
-    // stays PENDING/FAILED and the cron worker will retry.
-    // §NON-BLOCKING: this is fire-and-forget (not awaited) — the response is
-    // returned immediately. The outbox row is the durable record.
+    // §PHASE-A/CRITICAL-5.1: durable post-commit outbox processing via after().
+    // The outbox rows were created atomically INSIDE createInvoice's
+    // $transaction. after() runs AFTER the response is sent BUT is backed by
+    // the platform's waitUntil (Vercel) — unlike the previous fire-and-forget
+    // floating promise, which could be killed at serverless exit BEFORE the
+    // outbox was processed, leaving rewards silently PENDING (vercel.json
+    // intentionally has no high-frequency cron for this — Vercel Hobby plan
+    // limits). A GitHub Actions cron (.github/workflows/reward-accrual-cron.yml)
+    // drains any missed rows every 15 minutes as the backup path.
     // §IDEMPOTENCY: CustomerRewardEvent.@@unique([businessId, sourceInvoiceId])
-    // guarantees at-most-once accrual (idempotent / at-most-once per invoice).
-    // The outbox row is the at-least-once trigger (the cron + immediate
-    // handler may both invoke accrual). Together: effectively exactly-once
-    // business effect.
-    processOutboxRowForInvoice(business.id, invoice.id)
-
-    // §PRODUCT-FEEDBACK-OUTBOX: durable post-commit processing. Replaces the
-    // old fire-and-forget maybeCreateProductFeedbackForInvoice. The outbox
-    // row was created atomically INSIDE createInvoice's $transaction
-    // (src/lib/invoice-service.ts). This call invokes
-    // processFeedbackOutboxRowForInvoice which:
-    //   1. finds the outbox row (already committed with the invoice)
-    //   2. parses the productIds JSON → one ProductFeedback per unique
-    //      productId (or one generic record when productIds is null/empty)
-    //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
-    //
-    // §NON-FATAL: if this fails, the sale remains committed. The outbox row
-    // stays PENDING/FAILED and the cron worker will retry.
-    // §NON-BLOCKING: fire-and-forget (not awaited) — the response is returned
-    // immediately. The outbox row is the durable record.
-    // §IDEMPOTENCY: createProductFeedbackRecord's dedupKey + partial unique
-    // index guarantees at-most-one active feedback per (party, invoice,
-    // product) tuple. The outbox row is the at-least-once trigger.
-    processFeedbackOutboxRowForInvoice(business.id, invoice.id)
+    // guarantees at-most-once accrual per invoice; the outbox row is the
+    // at-least-once trigger. Together: effectively exactly-once business effect.
+    // §FALLBACK: after() throws when the handler is invoked OUTSIDE a request
+    // scope (direct invocation in integration tests / scripts). In that
+    // context there is no serverless-exit risk, so run the post-commit work
+    // inline (awaited) — deterministic and safe. In production (real HTTP)
+    // after() is backed by the platform's waitUntil and never throws.
+    const postCommitOutbox = async () => {
+      try {
+        await processOutboxRowForInvoice(business.id, invoice.id)
+      } catch (e) {
+        // §NON-FATAL: the sale is committed; the outbox row stays PENDING and
+        // the cron backup will retry.
+        console.error('Reward outbox after() processing failed (non-fatal):', e)
+      }
+      try {
+        await processFeedbackOutboxRowForInvoice(business.id, invoice.id)
+      } catch (e) {
+        console.error('Feedback outbox after() processing failed (non-fatal):', e)
+      }
+    }
+    try {
+      after(postCommitOutbox)
+    } catch {
+      await postCommitOutbox()
+    }
 
     const response = NextResponse.json(serializeDecimals(invoice))
     if (saleNotificationCreated) {

@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
-import { parseReportDateRange } from '@/lib/reports-csv'
 import { computeRangeBounds, type DashboardRange } from '@/lib/date-ranges'
 
 // §VERCEL-LIMIT: Allow up to 30s for report aggregation across many invoices/items
@@ -62,15 +61,25 @@ export async function GET(req: NextRequest) {
     const startDate = url.searchParams.get('startDate')
     const endDate = url.searchParams.get('endDate')
     dateRange = computeRangeBounds(rangeParam, startDate, endDate)
-    // §FALLBACK: If 'custom' range had invalid dates, fall back to legacy
-    // ?start=&end= parsing (or null = all-time).
-    if (!dateRange) {
-      dateRange = parseReportDateRange(url.searchParams)
+  }
+  // §PHASE-A/HIGH-4.1: legacy ?start=YYYY-MM-DD&end=YYYY-MM-DD path (GST tab) —
+  // now IST-correct. The old parseReportDateRange parsed these as UTC
+  // midnight, so IST sales made between 00:00–05:30 IST fell outside the
+  // selected day (early-morning sales booked to the wrong day/month). The
+  // date strings are now interpreted as IST calendar days via the shared
+  // computeRangeBounds('custom') (start-of-day IST → end-of-day IST,
+  // reversed inputs auto-swapped). One-sided ranges keep the legacy
+  // semantics: start-only → [start … today(IST)], end-only → [1970-01-01 … end].
+  if (!dateRange) {
+    const startStr = (url.searchParams.get('start') || '').trim()
+    const endStr = (url.searchParams.get('end') || '').trim()
+    if (startStr || endStr) {
+      const istToday = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
+      const startDay = startStr.slice(0, 10) || '1970-01-01'
+      const endDay = endStr.slice(0, 10) || istToday
+      // Invalid dates → null (all-time), matching the legacy parser's behavior.
+      dateRange = computeRangeBounds('custom', startDay, endDay)
     }
-  } else {
-    // §LEGACY-PATH: Reports view's own P&L/GST filter sends ?start=&end=
-    // YYYY-MM-DD strings. Preserved as-is for backward compatibility.
-    dateRange = parseReportDateRange(url.searchParams)
   }
 
   // Build the createdAt filter object (undefined = no date filter = all-time)

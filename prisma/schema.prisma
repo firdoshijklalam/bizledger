@@ -619,6 +619,12 @@ model InvoiceItem {
   // falls back to current Product.purchasePrice (LEGACY FALLBACK, marked as
   // approximate in the report). New sales always populate this field.
   purchasePriceSnapshot Decimal? @db.Decimal(18, 2)
+  // §PHASE-A/HIGH-2.3: Retail-sale flag captured at invoice creation time from
+  // the product's retailEnabled && conversionFactor state. TRUE = item was sold
+  // via the fractional loose-stock deduction engine; FALSE = bulk sale/purchase
+  // item. NULL = legacy rows created before this column existed (void reversal
+  // falls back to the product's current retail flag for those).
+  isRetail Boolean?
 
   invoice Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)

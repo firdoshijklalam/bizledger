@@ -7,6 +7,11 @@
  * under concurrent access. The actual concurrency is tested at the SQL level
  * (Prisma's increment/decrement translates to UPDATE SET balance = balance ± n,
  * which is atomic). This test verifies the LOGIC is correct.
+ *
+ * §PHASE-A/CRITICAL-2.1: purchase invoice party-balance updates now use a
+ * SIGNED delta (Vyapar/Khata convention: +ve balance = party owes US,
+ * −ve = WE owe the party). A credit purchase DECREASES the balance by
+ * amountDue — payable is now negative.
  */
 export {}
 
@@ -35,11 +40,27 @@ function approxEqual(a: number, b: number, tolerance = 0.01): boolean {
 // The key property: each update reads the CURRENT balance and applies the delta.
 // Multiple concurrent updates are serialized by the database — no lost updates.
 function simulateAtomicUpdate(currentBalance: number, type: 'credit' | 'debit', amount: number): number {
+  // Manual /api/transactions payment semantics (NOT touched by §PHASE-A):
   // credit (money in) → decrement receivable balance
   // debit (money out) → increment payable balance
+  // (§PHASE-A note: the manual path's own debit→increment convention is a
+  //  separate pre-existing behavior, out of scope for the invoice sign fix.)
   if (type === 'credit') return currentBalance - amount
   if (type === 'debit') return currentBalance + amount
   return currentBalance
+}
+
+// ─── Simulate the invoice-service purchase party-balance update ──────
+// §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
+// Convention (Vyapar/Khata): +ve balance = party owes US; −ve = WE owe party.
+// A purchase invoice applies the SIGNED delta `overpayment − amountDue` via
+// the SAME atomic Prisma pattern (`balance: { increment: balanceDelta }`),
+// so a normal credit purchase (overpayment = 0) DECREASES the balance by
+// amountDue. The OLD code incremented (wrong sign — supplier payable looked
+// like the supplier owed us).
+function simulatePurchaseUpdate(currentBalance: number, amountDue: number, overpayment = 0): number {
+  const balanceDelta = overpayment - amountDue
+  return currentBalance + balanceDelta // atomic: reads CURRENT balance, applies signed delta
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -71,28 +92,30 @@ console.log('\nTest 2: Same credits in reverse order — same result')
   assert(approxEqual(balance, 500), `final balance = 500 (order-independent)`)
 }
 
-// Test 3: Concurrent debits — balance increases correctly
-console.log('\nTest 3: Concurrent debits (purchases) — balance increases')
+// Test 3: Concurrent debits — payable balance decreases correctly
+console.log('\nTest 3: Concurrent debits (purchases) — payable balance decreases')
 {
   // Initial balance = 0 (supplier, we owe nothing)
   // Two purchases on credit: 500 + 300
-  // Expected: 0 + 500 + 300 = 800 (we now owe 800)
+  // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
+  // Expected: 0 − 500 − 300 = −800 (we now owe 800; balance = −800)
   let balance = 0
-  balance = simulateAtomicUpdate(balance, 'debit', 500)
-  balance = simulateAtomicUpdate(balance, 'debit', 300)
-  assert(approxEqual(balance, 800), `final balance = 800 (got ${balance})`)
+  balance = simulatePurchaseUpdate(balance, 500) // Purchase 1 (credit)
+  balance = simulatePurchaseUpdate(balance, 300) // Purchase 2 (credit)
+  assert(approxEqual(balance, -800), `final balance = -800 (got ${balance})`)
 }
 
 // Test 4: Mixed credit and debit — net effect correct
 console.log('\nTest 4: Mixed credit + debit — net effect correct')
 {
-  // Initial = 1000
+  // Initial = 1000 (customer owes us 1000)
   // Credit 300 (payment received) → 700
-  // Debit 200 (new purchase on credit) → 900
+  // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
+  // Debit 200 (new purchase on credit) → 700 − 200 = 500
   let balance = 1000
   balance = simulateAtomicUpdate(balance, 'credit', 300)
-  balance = simulateAtomicUpdate(balance, 'debit', 200)
-  assert(approxEqual(balance, 900), `final balance = 900 (got ${balance})`)
+  balance = simulatePurchaseUpdate(balance, 200)
+  assert(approxEqual(balance, 500), `final balance = 500 (got ${balance})`)
 }
 
 // Test 5: Many concurrent payments — all applied

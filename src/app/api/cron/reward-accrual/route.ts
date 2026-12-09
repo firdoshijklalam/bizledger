@@ -5,7 +5,13 @@ import { reconcileRewardAccrualOutbox, RECONCILIATION_LIMIT } from '@/lib/reward
 // §STEP7A-CRON-ROUTE: drains the RewardAccrualOutbox + runs cursor-based
 // incremental reconciliation.
 //
-// §SCHEDULE: */5 * * * * (every 5 minutes, configured in vercel.json).
+// §SCHEDULE (§PHASE-A/CRITICAL-5.1): TWO delivery paths, no vercel.json cron:
+//   1. Primary: after() post-commit processing at invoice/order creation
+//      (platform waitUntil — survives serverless exit).
+//   2. Backup: .github/workflows/reward-accrual-cron.yml — GitHub Actions
+//      cron every 15 minutes POSTing here with CRON_SECRET.
+// vercel.json intentionally does NOT schedule this route: the Vercel Hobby
+// plan's cron limits make high-frequency schedules fail the deployment.
 //
 // §SECURITY: requires CRON_SECRET in the Authorization header. Vercel Cron
 // sends `Authorization: Bearer ${CRON_SECRET}`. We reject any request

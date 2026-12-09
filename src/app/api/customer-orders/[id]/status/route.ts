@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { after, NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { generateSearchTags } from '@/lib/transliteration'
 import { apiError } from '@/lib/api-error'
@@ -268,19 +268,26 @@ async function syncCompletedOrder(order: any, businessId: string) {
     return { order: updatedOrder, transaction, invoice, party }
   })
 
-  // §STEP7-REWARD-OUTBOX: durable post-commit processing. Replaces the old
-  // fire-and-forget accrueCustomerRewardFromInvoice(...).catch(console.error).
-  //
-  // This invokes processOutboxRowForInvoice which:
-  //   1. finds the outbox row (created atomically above)
-  //   2. invokes accrueCustomerRewardFromInvoice (idempotent by sourceInvoiceId)
-  //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
-  //
-  // §NON-FATAL: if this fails, the completed online order remains committed.
-  // The outbox row stays PENDING/FAILED and the cron worker will retry.
-  // §NON-BLOCKING: this is fire-and-forget (not awaited) — the response is
-  // returned immediately. The outbox row is the durable record.
-  processOutboxRowForInvoice(businessId, result.invoice.id)
+  // §PHASE-A/CRITICAL-5.1: durable post-commit reward processing via after() —
+  // platform-backed (waitUntil), so the invocation is not killed at serverless
+  // exit before the outbox row is processed. The GitHub Actions cron
+  // (reward-accrual-cron.yml, every 15 min) is the backup path.
+  // §FALLBACK: after() throws outside a request scope (direct invocation in
+  // tests) — run inline (awaited) then; production uses after()/waitUntil.
+  const postCommitOutbox = async () => {
+    try {
+      await processOutboxRowForInvoice(businessId, result.invoice.id)
+    } catch (e) {
+      // §NON-FATAL: the completed online order is committed; the outbox row
+      // stays PENDING and the cron backup will retry.
+      console.error('Reward outbox after() processing failed (non-fatal):', e)
+    }
+  }
+  try {
+    after(postCommitOutbox)
+  } catch {
+    await postCommitOutbox()
+  }
 
   // §DECIMAL-FIX-C: result.order is a CustomerOrder with raw Decimal fields
   // (subtotal, deliveryCharge, grandTotal, commissionAmount).

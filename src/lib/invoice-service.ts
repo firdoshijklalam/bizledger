@@ -3,6 +3,7 @@ import { db } from '@/lib/db'
 import { generateToken, generateInvoiceNumber } from '@/lib/utils'
 import { recalculatePartyGrade } from '@/lib/grade-calculator'
 import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
+import { hasEnoughLooseStock, getTotalInSubUnits, processLooseSale, type ProductStock } from '@/lib/stock-engine'
 
 // §P16-STEP3.8.1: Per-business async mutex for serializing invoice creation.
 //
@@ -134,6 +135,12 @@ export async function createInvoice(body: any, business: { id: string }): Promis
     ? body.saleOperationId
     : null
 
+  // §STOCK-DIRECTION: Sale → decrement stock; Purchase → increment stock.
+  // (§PHASE-A: hoisted here because the per-item retail detection in
+  // serverItems below also needs to know the invoice direction.)
+  const invoiceType = body.type || 'sales'
+  const isPurchase = invoiceType === 'purchase'
+
   // §INPUT-VALIDATION: Validate items — quantity, price, discount, gstRate
   // must be finite numbers. Reject NaN, Infinity, negative values.
   // This runs BEFORE the mutex (pure validation, no DB access).
@@ -238,13 +245,20 @@ export async function createInvoice(body: any, business: { id: string }): Promis
   const _products = _productIds.length > 0
     ? await db.product.findMany({
         where: { id: { in: _productIds }, businessId: business.id },
-        select: { id: true, name: true, purchasePrice: true },
+        select: { id: true, name: true, purchasePrice: true, retailEnabled: true, conversionFactor: true },
       })
     : []
   const productNameMap = Object.fromEntries(_products.map((p) => [p.id, p.name]))
   // §P16-STEP2: purchasePrice map for snapshot — keyed by productId.
   const productPurchasePriceMap = Object.fromEntries(
     _products.map((p) => [p.id, p.purchasePrice.toNumber()])
+  )
+  // §PHASE-A/HIGH-2.3: per-product retail capability map — the SAME condition
+  // that drives the fractional deduction engine below (retailEnabled &&
+  // conversionFactor). Snapshot at creation time; captured durably on each
+  // InvoiceItem so invoice VOID can reverse stock without price heuristics.
+  const productRetailMap: Record<string, boolean> = Object.fromEntries(
+    _products.map((p) => [p.id, !!(p as any).retailEnabled && !!(p as any).conversionFactor])
   )
 
   // §STEP-1: Calculate per-item line totals (server-authoritative)
@@ -254,10 +268,14 @@ export async function createInvoice(body: any, business: { id: string }): Promis
     const itemDiscount = Number(i.discount) || 0
     const gstRate = Math.min(100, Math.max(0, Number(i.gstRate) || 0))
     const lineTotal = Math.max(0, qty * unitPrice - itemDiscount)
+    // §PHASE-A/HIGH-2.3: retail (loose-sale) flag captured at CREATION time —
+    // the authoritative metadata used by invoice VOID to reverse stock.
+    const _isRetail = !isPurchase && !!i.productId && productRetailMap[i.productId] === true
     return {
       ...i,
       _serverTotal: lineTotal,
       _serverGstRate: gstRate,
+      _isRetail,
       _serverName: i.name || (i.productId ? productNameMap[i.productId] : undefined) || 'Unnamed Product',
     }
   })
@@ -318,10 +336,6 @@ export async function createInvoice(body: any, business: { id: string }): Promis
   const amountDue = Math.max(0, grandTotal - amountPaid)
   const status = amountDue <= 0 ? 'paid' : amountPaid > 0 ? 'partial' : 'unpaid'
 
-  // §STOCK-DIRECTION: Sale → decrement stock; Purchase → increment stock.
-  const invoiceType = body.type || 'sales'
-  const isPurchase = invoiceType === 'purchase'
-
   // §STOCK-VALIDATION + §PRODUCT-OWNERSHIP: Check stock AND verify product
   // belongs to the authenticated business. NEVER continue silently if a
   // product is not found — that would allow foreign products in invoices.
@@ -339,7 +353,20 @@ export async function createInvoice(body: any, business: { id: string }): Promis
         }
         const qty = Number(item.quantity)
         const isRetailSale = (product as any).retailEnabled && (product as any).conversionFactor
-        if (!isRetailSale) {
+        if (isRetailSale) {
+          // §PHASE-A/HIGH-3.1: retail (loose) sale — validate TOTAL stock in
+          // sub-units (bulk × conversionFactor + loose). Previously retail
+          // items skipped stock validation entirely, allowing NEGATIVE stock.
+          const productStock: ProductStock = {
+            stock: product.stock,
+            looseStock: (product as any).looseStock || 0,
+            conversionFactor: (product as any).conversionFactor,
+            retailUnit: (product as any).retailUnit || null,
+          }
+          if (!hasEnoughLooseStock(productStock, qty)) {
+            throw new InvoiceValidationError(`Insufficient stock for "${product.name}". Available: ${getTotalInSubUnits(productStock)} ${(product as any).retailUnit || 'units'}, Requested: ${qty}`)
+          }
+        } else {
           // Bulk sale — check if enough stock
           if (product.stock < qty) {
             throw new InvoiceValidationError(`Insufficient stock for "${product.name}". Available: ${product.stock} ${product.unit}, Requested: ${qty}`)
@@ -444,6 +471,8 @@ export async function createInvoice(body: any, business: { id: string }): Promis
               discount: Number(i.discount) || 0,
               gstRate: i._serverGstRate,
               total: i._serverTotal, // §SERVER-AUTHORITATIVE: use server-calculated total
+              // §PHASE-A/HIGH-2.3: durable retail-sale flag for void reversal.
+              isRetail: i._isRetail === true,
               // §P16-STEP2: Snapshot the product's purchasePrice at sale time.
               // This ensures Reports P&L COGS uses the HISTORICAL cost (not the
               // current mutable product.purchasePrice). NULL for items without
@@ -484,34 +513,36 @@ export async function createInvoice(body: any, business: { id: string }): Promis
             // §SALE: Stock DECREASES — retail or bulk
             const isRetailSale = (product as any).retailEnabled && (product as any).conversionFactor
             if (isRetailSale) {
-              // PRD Part 11 §3.1: Fractional deduction engine
-              const factor = (product as any).conversionFactor
-              let bulkStock = product.stock
-              let looseStock = (product as any).looseStock || 0
-              let remaining = qty
-              if (looseStock >= remaining) {
-                looseStock -= remaining
-                remaining = 0
-              } else {
-                remaining -= looseStock
-                looseStock = 0
+              // PRD Part 11 §3.1: Fractional deduction engine — now the SHARED,
+              // tested implementation from src/lib/stock-engine.ts (replaces the
+              // duplicated inline copy).
+              // §PHASE-A/HIGH-3.1: enforce sufficiency INSIDE the transaction
+              // too — under multi-instance concurrency (serverless), the outer
+              // pre-validation may have raced against another sale.
+              const productStock: ProductStock = {
+                stock: product.stock,
+                looseStock: (product as any).looseStock || 0,
+                conversionFactor: (product as any).conversionFactor,
+                retailUnit: (product as any).retailUnit || null,
               }
-              while (remaining > 0 && bulkStock > 0) {
-                bulkStock -= 1
-                looseStock += factor
-                if (looseStock >= remaining) {
-                  looseStock -= remaining
-                  remaining = 0
-                } else {
-                  remaining -= looseStock
-                  looseStock = 0
-                }
+              if (!hasEnoughLooseStock(productStock, qty)) {
+                throw new InvoiceValidationError(
+                  `Insufficient stock for "${product.name}". Available: ${getTotalInSubUnits(productStock)} ${(product as any).retailUnit || 'units'}, Requested: ${qty}`
+                )
               }
+              const { bulkStock, looseStock } = processLooseSale(productStock, qty)
               await tx.product.update({
                 where: { id: item.productId },
                 data: { stock: bulkStock, looseStock },
               })
             } else {
+              // §PHASE-A/HIGH-3.1: bulk sufficiency also re-checked inside the
+              // transaction (race safety), then decrement.
+              if (product.stock < qty) {
+                throw new InvoiceValidationError(
+                  `Insufficient stock for "${product.name}". Available: ${product.stock} ${product.unit}, Requested: ${qty}`
+                )
+              }
               // Normal bulk sale — decrement stock
               await tx.product.update({
                 where: { id: item.productId },
@@ -522,22 +553,29 @@ export async function createInvoice(body: any, business: { id: string }): Promis
         }
       }
 
-      // 3. Update party balance for the UNPAID portion
-      // §BALANCE-FIX: The party balance must reflect the amount the customer
-      // still owes (amountDue), regardless of paymentMode. Previously this
-      // only ran for paymentMode==='credit' — which meant partial cash
-      // payments (amountPaid < grandTotal) left the customer's balance at 0
-      // even though they owed amountDue. Now we update by amountDue:
-      //   - Credit sale (amountPaid=0): amountDue=grandTotal → balance += grandTotal
-      //   - Partial cash (amountPaid<grandTotal): balance += amountDue
-      //   - Full cash (amountPaid=grandTotal): amountDue=0 → no change
-      // §OWNERSHIP: Party ownership verified BEFORE the transaction. Using
-      // updateMany with businessId as an extra safety net.
-      if (body.partyId && amountDue > 0) {
-        await tx.party.updateMany({
-          where: { id: body.partyId, businessId: business.id },
-          data: { balance: { increment: amountDue } },
-        })
+      // 3. Update party balance — direction-aware, overpayment-aware
+      // §PHASE-A/CRITICAL-2.1 + HIGH-2.2 (Vyapar/Khata-style convention):
+      //   positive balance = party owes US (receivable)
+      //   negative balance = WE owe the party (payable)
+      //   SALE:     balance += amountDue − overpayment
+      //             (customer owes the unpaid part; any excess paid is an
+      //              ADVANCE we owe back — previously silently lost)
+      //   PURCHASE: balance += overpayment − amountDue
+      //             (we owe the supplier the unpaid part — previously the
+      //              WRONG SIGN was applied, making a supplier payable look
+      //              like the supplier owed us; excess paid to a supplier is
+      //              an advance WE hold with them)
+      const overpayment = Math.max(0, amountPaid - grandTotal)
+      if (body.partyId) {
+        const balanceDelta = isPurchase
+          ? overpayment - amountDue
+          : amountDue - overpayment
+        if (balanceDelta !== 0) {
+          await tx.party.updateMany({
+            where: { id: body.partyId, businessId: business.id },
+            data: { balance: { increment: balanceDelta } },
+          })
+        }
       }
 
       // 4. Create transaction record(s)

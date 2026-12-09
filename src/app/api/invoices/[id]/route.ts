@@ -5,6 +5,7 @@ import { apiError } from '@/lib/api-error'
 import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { requireRole } from '@/lib/auth/session'
 import { serializeDecimals } from '@/lib/decimal-serializer'
+import { normalizeStock } from '@/lib/stock-engine'
 
 // GET /api/invoices/[id]
 // Security: verifies the invoice belongs to the current business.
@@ -46,7 +47,15 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 // Updates an invoice. Used by History module for:
 //   - Status update (e.g., mark "Pick Up Later" → "Handed Over" via deliveryStatus)
 //   - Payment mode / amountPaid adjustments
-// Body: partial Invoice fields (deliveryStatus, paymentMode, amountPaid, amountDue, status, notes)
+// Body: partial Invoice fields (deliveryStatus, paymentMode, amountPaid, amountDue, status, notes, collectedByName, collectedByRole, paidToName, paidToRole)
+//
+// §PHASE-A/HIGH-1.1 + HIGH-2.2: When amountPaid changes, the party balance and
+// the invoice-linked Transaction rows (cash portion / credit portion, incl.
+// SalePad Khata ledger entries) are re-synced in the SAME prisma.$transaction
+// as the invoice update — previously the invoice was updated alone, silently
+// drifting the party's balance and the ledger out of sync. Overpayment
+// (amountPaid > grandTotal) is recorded as an ADVANCE on the party's balance
+// instead of being silently lost.
 export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
   const business = await getCurrentBusiness()
@@ -66,22 +75,144 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       if (k in body) updateData[k] = body[k]
     }
 
-    // If deliveryStatus changes to 'handed' from 'pickup', that's a fulfillment
-    // update — no balance change. If paymentMode/amountPaid change, recompute
-    // amountDue + status.
-    if ('amountPaid' in updateData || 'amountDue' in updateData) {
+    const isFinancialEdit = 'amountPaid' in updateData || 'amountDue' in updateData
+
+    // §PHASE-A/VOID-GUARD: a voided invoice has already been fully
+    // contra-reversed (stock, balance, reversal transaction). Editing its
+    // payment fields would corrupt the reversed state — reject.
+    if (existing.status === 'void' && isFinancialEdit) {
+      return NextResponse.json({ error: 'Cannot change payment fields of a voided invoice' }, { status: 400 })
+    }
+
+    if (isFinancialEdit) {
       const paid = Number(updateData.amountPaid ?? existing.amountPaid)
-      const total = existing.grandTotal
-      const due = Math.max(0, total.toNumber() - paid)
+      if (!Number.isFinite(paid) || paid < 0) {
+        return NextResponse.json({ error: 'Invalid amountPaid: must be a non-negative number' }, { status: 400 })
+      }
+      const total = existing.grandTotal.toNumber()
+      // §HIGH-2.2: overpayment is NOT lost — amountDue floors at 0 and the
+      // excess lands on the party balance as advance (sync below).
+      const due = Math.max(0, total - paid)
       updateData.amountPaid = paid
       updateData.amountDue = due
       updateData.status = due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid'
     }
 
-    const updated = await db.invoice.update({
-      where: { id },
-      data: updateData,
-      include: { party: true, items: true },
+    // Non-financial edits (deliveryStatus, notes, …) — plain update.
+    if (!isFinancialEdit) {
+      const updated = await db.invoice.update({
+        where: { id },
+        data: updateData,
+        include: { party: true, items: true },
+      })
+      return NextResponse.json(serializeDecimals(updated))
+    }
+
+    // ── Financial edit: sync side-effects ATOMICALLY with the invoice row ──
+    const isPurchase = existing.type === 'purchase'
+    const total = existing.grandTotal.toNumber()
+    const oldPaid = existing.amountPaid.toNumber()
+    const oldDue = existing.amountDue.toNumber()
+    const newPaid = Number(updateData.amountPaid)
+    const newDue = Number(updateData.amountDue)
+
+    // §BALANCE-SIGN (mirrors createInvoice): sales → customer owes (receivable, +);
+    // purchases → we owe the supplier (payable, −). Advance is the opposite sign.
+    const oldOverpay = Math.max(0, oldPaid - total)
+    const newOverpay = Math.max(0, newPaid - total)
+    const balanceDelta = isPurchase
+      ? (newOverpay - oldOverpay) - (newDue - oldDue)
+      : (newDue - oldDue) - (newOverpay - oldOverpay)
+
+    const updated = await db.$transaction(async (tx) => {
+      // 1. Party balance — atomic signed increment (never read-then-write).
+      if (existing.partyId && balanceDelta !== 0) {
+        await tx.party.updateMany({
+          where: { id: existing.partyId, businessId: business.id },
+          data: { balance: { increment: balanceDelta } },
+        })
+      }
+
+      // 2. Invoice-linked transactions — keep cash/credit portions in sync.
+      //    Convention (from createInvoice): cash-portion subtype +
+      //    credit-portion subtype; SalePad ledger rows (category 'Cash Sale' /
+      //    'Credit Sale', no transactionSubtype) mirror the same amounts.
+      const linked = await tx.transaction.findMany({ where: { invoiceId: existing.id } })
+      const cashSubtype = isPurchase ? 'purchase_inventory_cash' : 'sale_invoice'
+      const creditSubtype = isPurchase ? 'purchase_inventory_credit' : 'credit_sale'
+      const cashTx = linked.find((t) => t.transactionSubtype === cashSubtype)
+      const creditTx = linked.find((t) => t.transactionSubtype === creditSubtype)
+
+      if (newPaid > 0) {
+        if (cashTx) {
+          if (cashTx.amount.toNumber() !== newPaid) {
+            await tx.transaction.update({ where: { id: cashTx.id }, data: { amount: newPaid } })
+          }
+        } else {
+          await tx.transaction.create({
+            data: {
+              businessId: business.id, partyId: existing.partyId ?? null,
+              type: isPurchase ? 'debit' : 'sale', amount: newPaid,
+              description: `Invoice ${existing.invoiceNumber} (cash portion)`,
+              category: isPurchase ? 'Purchase' : 'Sale', invoiceId: existing.id,
+              transactionSubtype: cashSubtype, source: 'invoice',
+            },
+          })
+        }
+      } else if (cashTx) {
+        await tx.transaction.delete({ where: { id: cashTx.id } })
+      }
+
+      if (newDue > 0) {
+        if (creditTx) {
+          if (creditTx.amount.toNumber() !== newDue) {
+            await tx.transaction.update({ where: { id: creditTx.id }, data: { amount: newDue } })
+          }
+        } else {
+          await tx.transaction.create({
+            data: {
+              businessId: business.id, partyId: existing.partyId ?? null,
+              type: isPurchase ? 'debit' : 'sale', amount: newDue,
+              description: `Invoice ${existing.invoiceNumber} (credit portion)`,
+              category: isPurchase ? 'Purchase' : 'Sale', invoiceId: existing.id,
+              transactionSubtype: creditSubtype, source: 'invoice',
+            },
+          })
+        }
+      } else if (creditTx) {
+        await tx.transaction.delete({ where: { id: creditTx.id } })
+      }
+
+      // 2b. SalePad Khata ledger rows (if this invoice was created in SalePad
+      // mode) — same numbers, kept in sync so the ledger shows the edited
+      // paid/due amounts.
+      const salePadCash = linked.find((t) => !t.transactionSubtype && t.category === 'Cash Sale')
+      const salePadCredit = linked.find((t) => !t.transactionSubtype && t.category === 'Credit Sale')
+      if (salePadCash) {
+        if (newPaid > 0) {
+          if (salePadCash.amount.toNumber() !== newPaid) {
+            await tx.transaction.update({ where: { id: salePadCash.id }, data: { amount: newPaid } })
+          }
+        } else {
+          await tx.transaction.delete({ where: { id: salePadCash.id } })
+        }
+      }
+      if (salePadCredit) {
+        if (newDue > 0) {
+          if (salePadCredit.amount.toNumber() !== newDue) {
+            await tx.transaction.update({ where: { id: salePadCredit.id }, data: { amount: newDue } })
+          }
+        } else {
+          await tx.transaction.delete({ where: { id: salePadCredit.id } })
+        }
+      }
+
+      // 3. Invoice row — LAST, inside the same transaction.
+      return tx.invoice.update({
+        where: { id },
+        data: updateData,
+        include: { party: true, items: true },
+      })
     })
 
     return NextResponse.json(serializeDecimals(updated))
@@ -133,6 +264,16 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
 
     const isPurchaseInvoice = invoice.type === 'purchase'
     const amountDue = invoice.amountDue.toNumber()
+    // §PHASE-A/CRITICAL-2.1 + HIGH-2.2 (symmetry with createInvoice):
+    //   SALE:     creation added (amountDue − overpayment) → void subtracts it
+    //   PURCHASE: creation added (overpayment − amountDue) → void subtracts it
+    // This also correctly reverses LEGACY purchase rows (created before the
+    // sign fix wrongly INCREMENTED by amountDue): for those, overpayment=0 and
+    // this applies −amountDue — the exact reversal of the legacy effect.
+    const overpayment = Math.max(0, invoice.amountPaid.toNumber() - invoice.grandTotal.toNumber())
+    const balanceReversal = isPurchaseInvoice
+      ? amountDue - overpayment
+      : overpayment - amountDue
 
     // §ATOMIC: All reversals in a single transaction.
     const voided = await db.$transaction(async (tx) => {
@@ -153,18 +294,34 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
               data: { stock: { decrement: item.quantity } },
             })
           } else {
-            // §RETAIL-AWARE: Check if this was a retail (loose) sale.
-            // If the item's unitPrice matches the product's retailSalePrice,
-            // it was a loose sale — only restore looseStock, NOT bulk stock.
-            const isRetailSale = product.retailEnabled &&
-              product.retailSalePrice &&
-              Math.abs(item.unitPrice.toNumber() - product.retailSalePrice.toNumber()) < 0.01
+            // §PHASE-A/HIGH-2.3: retail detection now uses the DURABLE
+            // isRetail flag captured at invoice creation — NOT the old
+            // unitPrice≈retailSalePrice heuristic, which misdetected bulk
+            // sales as retail whenever prices matched or the product's retail
+            // price changed after the sale. Legacy items (isRetail NULL,
+            // created before the column existed) fall back to the product's
+            // CURRENT retail capability flag.
+            const itemIsRetail: boolean = typeof item.isRetail === 'boolean'
+              ? item.isRetail
+              : !!(product.retailEnabled && (product as any).conversionFactor)
 
-            if (isRetailSale) {
-              // Retail sale: only looseStock was decremented → restore looseStock only
+            if (itemIsRetail && (product as any).conversionFactor) {
+              // Retail sale: the quantity was consumed from the loose pool
+              // (bulk bags may have been cut open at sale time — the sale's
+              // deduction engine may have converted bags to loose). Return
+              // the quantity to looseStock, then re-bag the overflow
+              // (Loose Overflow Rule, PRD Part 11 §4.1) via the shared
+              // stock engine — total sub-units are restored exactly.
+              const returnedLoose = (product.looseStock || 0) + item.quantity
+              const { bulkStock, looseStock } = normalizeStock({
+                stock: product.stock,
+                looseStock: returnedLoose,
+                conversionFactor: (product as any).conversionFactor,
+                retailUnit: (product as any).retailUnit || null,
+              })
               await tx.product.update({
                 where: { id: product.id },
-                data: { looseStock: { increment: item.quantity } },
+                data: { stock: bulkStock, looseStock },
               })
             } else {
               // Bulk sale: stock was decremented → restore stock
@@ -177,21 +334,17 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
         }
       }
 
-      // 2. Reverse party balance by amountDue (the unpaid portion that was added)
-      // §BALANCE-FIX: Previously only reversed for paymentMode==='credit' and
-      // reversed by grandTotal. Now reverses by amountDue for ALL sales where
-      // amountDue > 0 — correctly handling partial cash payments.
-      // §CONCURRENCY-FIX: Uses atomic `decrement` instead of read-then-write.
+      // 2. Reverse party balance — direction-aware + overpayment-aware
+      // §CONCURRENCY-FIX: atomic signed increment — safe against concurrent updates.
       let currentPartyBalance: number | null = null
-      if (invoice.partyId && amountDue > 0) {
+      if (invoice.partyId && balanceReversal !== 0) {
         const party = await tx.party.findFirst({
           where: { id: invoice.partyId, businessId: business.id },
         })
         if (party) {
-          // §ATOMIC: decrement is atomic at SQL level — safe against concurrent updates
           const updated = await tx.party.update({
             where: { id: party.id },
-            data: { balance: { decrement: amountDue } },
+            data: { balance: { increment: balanceReversal } },
             select: { balance: true },
           })
           currentPartyBalance = updated.balance.toNumber()
@@ -208,7 +361,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
           data: {
             businessId: business.id,
             partyId: invoice.partyId,
-            type: 'debit', // money out / reversal
+            type: isPurchaseInvoice ? 'credit' : 'debit', // §PHASE-A: contra entry — sale void = money out; purchase void = money back in
             amount: invoice.grandTotal,
             balanceAfter: currentPartyBalance,
             description: `Invoice ${invoice.invoiceNumber} voided/cancelled`,

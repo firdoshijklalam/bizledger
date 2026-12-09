@@ -1,0 +1,49 @@
+# BizLedger — Reward Accrual backup cron (§PHASE-A / CRITICAL-5.1)
+#
+# WHY GITHUB ACTIONS: vercel.json intentionally has NO cron entry for
+# /api/cron/reward-accrual — the Vercel Hobby plan's cron limits make
+# high-frequency schedules (e.g. */5 * * * *) fail the deployment. Primary
+# delivery is the after() post-commit hook at invoice creation; this workflow
+# is the durable BACKUP that drains any outbox rows missed by it (serverless
+# kill, deploy gap, DB hiccup).
+#
+# REQUIRED REPOSITORY SECRETS:
+#   CRON_SECRET        — the same secret the endpoint checks
+#                        (Authorization: Bearer <CRON_SECRET>)
+#   BIZLEDGER_APP_URL  — the public base URL, e.g. https://bizledger.vercel.app
+#                        (no trailing slash)
+#
+# Concurrency-guarded: overlapping runs are queued (never parallel), so the
+# outbox processor's atomic claim is never contended by two cron drains more
+# than necessary.
+
+name: reward-accrual-cron
+
+on:
+  schedule:
+    # Every 15 minutes (UTC)
+    - cron: '*/15 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: reward-accrual-cron
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drain-reward-outbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger reward accrual drain
+        run: |
+          if [ -z "${{ secrets.BIZLEDGER_APP_URL }}" ] || [ -z "${{ secrets.CRON_SECRET }}" ]; then
+            echo "::error::Missing required repository secrets BIZLEDGER_APP_URL / CRON_SECRET"
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 240 \
+            -X POST \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.BIZLEDGER_APP_URL }}/api/cron/reward-accrual"

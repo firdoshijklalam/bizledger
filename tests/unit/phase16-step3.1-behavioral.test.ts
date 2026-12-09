@@ -150,7 +150,7 @@ async function main() {
 
   // ═══════════════════════════════════════════════════════════════════════
   // §SCENARIO-F: Partial purchase ₹4,000 (₹2,000 paid, ₹2,000 credit)
-  // Expected: Cash Out=₹2,000, Payable=₹2,000, Purchase total=₹4,000
+  // Expected: Cash Out=₹2,000, Payable=₹2,000 (balance = −₹2,000), Purchase total=₹4,000
   // ═══════════════════════════════════════════════════════════════════════
   console.log('\n  SCENARIO F — Partial purchase ₹4k (₹2k cash, ₹2k credit):')
   {
@@ -163,9 +163,16 @@ async function main() {
     // Cash portion amount = amountPaid
     assert(invoicesSrc.includes('amount: amountPaid') || invoicesSrc.includes('amount: amountDue'),
       'F: Cash transaction amount = amountPaid, credit transaction amount = amountDue')
-    // Party balance updated by amountDue (the unpaid portion only)
-    assert(invoicesSrc.includes('balance: { increment: amountDue }'),
-      'F: Party balance incremented by amountDue (payable = amountDue, not grandTotal)')
+    // Party balance updated by the direction-aware SIGNED delta — driven by
+    // amountDue (the unpaid portion only), never grandTotal.
+    // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
+    assert(
+      invoicesSrc.includes('const balanceDelta = isPurchase\n          ? overpayment - amountDue\n          : amountDue - overpayment') ||
+        (invoicesSrc.includes('isPurchase') &&
+          invoicesSrc.includes('overpayment - amountDue') &&
+          invoicesSrc.includes('balance: { increment: balanceDelta }')),
+      'F: Party balance updated by amountDue-based signed delta (sale: += amountDue − overpayment; purchase: −= amountDue), not grandTotal'
+    )
   }
 
   // ═══════════════════════════════════════════════════════════════════════

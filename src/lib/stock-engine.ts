@@ -1,7 +1,7 @@
 // PRD Part 11 §3-4: Fractional Deduction Engine
 // Auto bulk-to-loose conversion + edge-case overflow validation
 
-interface ProductStock {
+export interface ProductStock {
   stock: number // bulk stock (bags)
   looseStock: number // loose stock (kg)
   conversionFactor: number | null // 1 bag = 25 kg
