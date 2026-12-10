@@ -1,0 +1,1053 @@
+diff --git a/.github/workflows/reward-accrual-cron.yml b/.github/workflows/reward-accrual-cron.yml
+new file mode 100644
+index 0000000..e99ba6d
+--- /dev/null
++++ b/.github/workflows/reward-accrual-cron.yml
+@@ -0,0 +1,49 @@
++# BizLedger — Reward Accrual backup cron (§PHASE-A / CRITICAL-5.1)
++#
++# WHY GITHUB ACTIONS: vercel.json intentionally has NO cron entry for
++# /api/cron/reward-accrual — the Vercel Hobby plan's cron limits make
++# high-frequency schedules (e.g. */5 * * * *) fail the deployment. Primary
++# delivery is the after() post-commit hook at invoice creation; this workflow
++# is the durable BACKUP that drains any outbox rows missed by it (serverless
++# kill, deploy gap, DB hiccup).
++#
++# REQUIRED REPOSITORY SECRETS:
++#   CRON_SECRET        — the same secret the endpoint checks
++#                        (Authorization: Bearer <CRON_SECRET>)
++#   BIZLEDGER_APP_URL  — the public base URL, e.g. https://bizledger.vercel.app
++#                        (no trailing slash)
++#
++# Concurrency-guarded: overlapping runs are queued (never parallel), so the
++# outbox processor's atomic claim is never contended by two cron drains more
++# than necessary.
++
++name: reward-accrual-cron
++
++on:
++  schedule:
++    # Every 15 minutes (UTC)
++    - cron: '*/15 * * * *'
++  workflow_dispatch: {}
++
++concurrency:
++  group: reward-accrual-cron
++  cancel-in-progress: false
++
++permissions:
++  contents: read
++
++jobs:
++  drain-reward-outbox:
++    runs-on: ubuntu-latest
++    timeout-minutes: 5
++    steps:
++      - name: Trigger reward accrual drain
++        run: |
++          if [ -z "${{ secrets.BIZLEDGER_APP_URL }}" ] || [ -z "${{ secrets.CRON_SECRET }}" ]; then
++            echo "::error::Missing required repository secrets BIZLEDGER_APP_URL / CRON_SECRET"
++            exit 1
++          fi
++          curl --fail --silent --show-error --max-time 240 \
++            -X POST \
++            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
++            "${{ secrets.BIZLEDGER_APP_URL }}/api/cron/reward-accrual"
+diff --git a/prisma/migrations/20261208022629_invoice_item_retail_metadata/migration.sql b/prisma/migrations/20261208022629_invoice_item_retail_metadata/migration.sql
+new file mode 100644
+index 0000000..778212f
+--- /dev/null
++++ b/prisma/migrations/20261208022629_invoice_item_retail_metadata/migration.sql
+@@ -0,0 +1,2 @@
++-- AlterTable
++ALTER TABLE "InvoiceItem" ADD COLUMN     "isRetail" BOOLEAN;
+diff --git a/prisma/schema.dev.prisma b/prisma/schema.dev.prisma
+index 416ddc5..3014e7c 100755
+--- a/prisma/schema.dev.prisma
++++ b/prisma/schema.dev.prisma
+@@ -499,6 +499,12 @@ model InvoiceItem {
+   fulfilledQty Float @default(0)
+   // §P16-STEP2: Historical cost snapshot (see schema.prisma for full docs)
+   purchasePriceSnapshot Decimal?
++  // §PHASE-A/HIGH-2.3: Retail-sale flag captured at invoice creation time from
++  // the product's retailEnabled && conversionFactor state. TRUE = item was sold
++  // via the fractional loose-stock deduction engine; FALSE = bulk sale/purchase
++  // item. NULL = legacy rows created before this column existed (void reversal
++  // falls back to the product's current retail flag for those).
++  isRetail Boolean?
+ 
+   invoice Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+   product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index acd56c1..46c5d0d 100755
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -619,6 +619,12 @@ model InvoiceItem {
+   // falls back to current Product.purchasePrice (LEGACY FALLBACK, marked as
+   // approximate in the report). New sales always populate this field.
+   purchasePriceSnapshot Decimal? @db.Decimal(18, 2)
++  // §PHASE-A/HIGH-2.3: Retail-sale flag captured at invoice creation time from
++  // the product's retailEnabled && conversionFactor state. TRUE = item was sold
++  // via the fractional loose-stock deduction engine; FALSE = bulk sale/purchase
++  // item. NULL = legacy rows created before this column existed (void reversal
++  // falls back to the product's current retail flag for those).
++  isRetail Boolean?
+ 
+   invoice Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+   product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+diff --git a/src/app/api/cron/reward-accrual/route.ts b/src/app/api/cron/reward-accrual/route.ts
+index e22d510..e3e7a83 100755
+--- a/src/app/api/cron/reward-accrual/route.ts
++++ b/src/app/api/cron/reward-accrual/route.ts
+@@ -5,7 +5,13 @@ import { reconcileRewardAccrualOutbox, RECONCILIATION_LIMIT } from '@/lib/reward
+ // §STEP7A-CRON-ROUTE: drains the RewardAccrualOutbox + runs cursor-based
+ // incremental reconciliation.
+ //
+-// §SCHEDULE: */5 * * * * (every 5 minutes, configured in vercel.json).
++// §SCHEDULE (§PHASE-A/CRITICAL-5.1): TWO delivery paths, no vercel.json cron:
++//   1. Primary: after() post-commit processing at invoice/order creation
++//      (platform waitUntil — survives serverless exit).
++//   2. Backup: .github/workflows/reward-accrual-cron.yml — GitHub Actions
++//      cron every 15 minutes POSTing here with CRON_SECRET.
++// vercel.json intentionally does NOT schedule this route: the Vercel Hobby
++// plan's cron limits make high-frequency schedules fail the deployment.
+ //
+ // §SECURITY: requires CRON_SECRET in the Authorization header. Vercel Cron
+ // sends `Authorization: Bearer ${CRON_SECRET}`. We reject any request
+diff --git a/src/app/api/customer-orders/[id]/status/route.ts b/src/app/api/customer-orders/[id]/status/route.ts
+index d39c4cf..fba3442 100755
+--- a/src/app/api/customer-orders/[id]/status/route.ts
++++ b/src/app/api/customer-orders/[id]/status/route.ts
+@@ -1,4 +1,4 @@
+-import { NextRequest, NextResponse } from 'next/server'
++import { after, NextRequest, NextResponse } from 'next/server'
+ import { db, getCurrentBusiness } from '@/lib/db'
+ import { generateSearchTags } from '@/lib/transliteration'
+ import { apiError } from '@/lib/api-error'
+@@ -268,19 +268,26 @@ async function syncCompletedOrder(order: any, businessId: string) {
+     return { order: updatedOrder, transaction, invoice, party }
+   })
+ 
+-  // §STEP7-REWARD-OUTBOX: durable post-commit processing. Replaces the old
+-  // fire-and-forget accrueCustomerRewardFromInvoice(...).catch(console.error).
+-  //
+-  // This invokes processOutboxRowForInvoice which:
+-  //   1. finds the outbox row (created atomically above)
+-  //   2. invokes accrueCustomerRewardFromInvoice (idempotent by sourceInvoiceId)
+-  //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
+-  //
+-  // §NON-FATAL: if this fails, the completed online order remains committed.
+-  // The outbox row stays PENDING/FAILED and the cron worker will retry.
+-  // §NON-BLOCKING: this is fire-and-forget (not awaited) — the response is
+-  // returned immediately. The outbox row is the durable record.
+-  processOutboxRowForInvoice(businessId, result.invoice.id)
++  // §PHASE-A/CRITICAL-5.1: durable post-commit reward processing via after() —
++  // platform-backed (waitUntil), so the invocation is not killed at serverless
++  // exit before the outbox row is processed. The GitHub Actions cron
++  // (reward-accrual-cron.yml, every 15 min) is the backup path.
++  // §FALLBACK: after() throws outside a request scope (direct invocation in
++  // tests) — run inline (awaited) then; production uses after()/waitUntil.
++  const postCommitOutbox = async () => {
++    try {
++      await processOutboxRowForInvoice(businessId, result.invoice.id)
++    } catch (e) {
++      // §NON-FATAL: the completed online order is committed; the outbox row
++      // stays PENDING and the cron backup will retry.
++      console.error('Reward outbox after() processing failed (non-fatal):', e)
++    }
++  }
++  try {
++    after(postCommitOutbox)
++  } catch {
++    await postCommitOutbox()
++  }
+ 
+   // §DECIMAL-FIX-C: result.order is a CustomerOrder with raw Decimal fields
+   // (subtotal, deliveryCharge, grandTotal, commissionAmount).
+diff --git a/src/app/api/invoices/[id]/route.ts b/src/app/api/invoices/[id]/route.ts
+index d4cda78..71590e8 100755
+--- a/src/app/api/invoices/[id]/route.ts
++++ b/src/app/api/invoices/[id]/route.ts
+@@ -5,6 +5,7 @@ import { apiError } from '@/lib/api-error'
+ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
+ import { requireRole } from '@/lib/auth/session'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
++import { normalizeStock } from '@/lib/stock-engine'
+ 
+ // GET /api/invoices/[id]
+ // Security: verifies the invoice belongs to the current business.
+@@ -46,7 +47,15 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
+ // Updates an invoice. Used by History module for:
+ //   - Status update (e.g., mark "Pick Up Later" → "Handed Over" via deliveryStatus)
+ //   - Payment mode / amountPaid adjustments
+-// Body: partial Invoice fields (deliveryStatus, paymentMode, amountPaid, amountDue, status, notes)
++// Body: partial Invoice fields (deliveryStatus, paymentMode, amountPaid, amountDue, status, notes, collectedByName, collectedByRole, paidToName, paidToRole)
++//
++// §PHASE-A/HIGH-1.1 + HIGH-2.2: When amountPaid changes, the party balance and
++// the invoice-linked Transaction rows (cash portion / credit portion, incl.
++// SalePad Khata ledger entries) are re-synced in the SAME prisma.$transaction
++// as the invoice update — previously the invoice was updated alone, silently
++// drifting the party's balance and the ledger out of sync. Overpayment
++// (amountPaid > grandTotal) is recorded as an ADVANCE on the party's balance
++// instead of being silently lost.
+ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+   const { id } = await params
+   const business = await getCurrentBusiness()
+@@ -66,22 +75,144 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id:
+       if (k in body) updateData[k] = body[k]
+     }
+ 
+-    // If deliveryStatus changes to 'handed' from 'pickup', that's a fulfillment
+-    // update — no balance change. If paymentMode/amountPaid change, recompute
+-    // amountDue + status.
+-    if ('amountPaid' in updateData || 'amountDue' in updateData) {
++    const isFinancialEdit = 'amountPaid' in updateData || 'amountDue' in updateData
++
++    // §PHASE-A/VOID-GUARD: a voided invoice has already been fully
++    // contra-reversed (stock, balance, reversal transaction). Editing its
++    // payment fields would corrupt the reversed state — reject.
++    if (existing.status === 'void' && isFinancialEdit) {
++      return NextResponse.json({ error: 'Cannot change payment fields of a voided invoice' }, { status: 400 })
++    }
++
++    if (isFinancialEdit) {
+       const paid = Number(updateData.amountPaid ?? existing.amountPaid)
+-      const total = existing.grandTotal
+-      const due = Math.max(0, total.toNumber() - paid)
++      if (!Number.isFinite(paid) || paid < 0) {
++        return NextResponse.json({ error: 'Invalid amountPaid: must be a non-negative number' }, { status: 400 })
++      }
++      const total = existing.grandTotal.toNumber()
++      // §HIGH-2.2: overpayment is NOT lost — amountDue floors at 0 and the
++      // excess lands on the party balance as advance (sync below).
++      const due = Math.max(0, total - paid)
+       updateData.amountPaid = paid
+       updateData.amountDue = due
+       updateData.status = due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid'
+     }
+ 
+-    const updated = await db.invoice.update({
+-      where: { id },
+-      data: updateData,
+-      include: { party: true, items: true },
++    // Non-financial edits (deliveryStatus, notes, …) — plain update.
++    if (!isFinancialEdit) {
++      const updated = await db.invoice.update({
++        where: { id },
++        data: updateData,
++        include: { party: true, items: true },
++      })
++      return NextResponse.json(serializeDecimals(updated))
++    }
++
++    // ── Financial edit: sync side-effects ATOMICALLY with the invoice row ──
++    const isPurchase = existing.type === 'purchase'
++    const total = existing.grandTotal.toNumber()
++    const oldPaid = existing.amountPaid.toNumber()
++    const oldDue = existing.amountDue.toNumber()
++    const newPaid = Number(updateData.amountPaid)
++    const newDue = Number(updateData.amountDue)
++
++    // §BALANCE-SIGN (mirrors createInvoice): sales → customer owes (receivable, +);
++    // purchases → we owe the supplier (payable, −). Advance is the opposite sign.
++    const oldOverpay = Math.max(0, oldPaid - total)
++    const newOverpay = Math.max(0, newPaid - total)
++    const balanceDelta = isPurchase
++      ? (newOverpay - oldOverpay) - (newDue - oldDue)
++      : (newDue - oldDue) - (newOverpay - oldOverpay)
++
++    const updated = await db.$transaction(async (tx) => {
++      // 1. Party balance — atomic signed increment (never read-then-write).
++      if (existing.partyId && balanceDelta !== 0) {
++        await tx.party.updateMany({
++          where: { id: existing.partyId, businessId: business.id },
++          data: { balance: { increment: balanceDelta } },
++        })
++      }
++
++      // 2. Invoice-linked transactions — keep cash/credit portions in sync.
++      //    Convention (from createInvoice): cash-portion subtype +
++      //    credit-portion subtype; SalePad ledger rows (category 'Cash Sale' /
++      //    'Credit Sale', no transactionSubtype) mirror the same amounts.
++      const linked = await tx.transaction.findMany({ where: { invoiceId: existing.id } })
++      const cashSubtype = isPurchase ? 'purchase_inventory_cash' : 'sale_invoice'
++      const creditSubtype = isPurchase ? 'purchase_inventory_credit' : 'credit_sale'
++      const cashTx = linked.find((t) => t.transactionSubtype === cashSubtype)
++      const creditTx = linked.find((t) => t.transactionSubtype === creditSubtype)
++
++      if (newPaid > 0) {
++        if (cashTx) {
++          if (cashTx.amount.toNumber() !== newPaid) {
++            await tx.transaction.update({ where: { id: cashTx.id }, data: { amount: newPaid } })
++          }
++        } else {
++          await tx.transaction.create({
++            data: {
++              businessId: business.id, partyId: existing.partyId ?? null,
++              type: isPurchase ? 'debit' : 'sale', amount: newPaid,
++              description: `Invoice ${existing.invoiceNumber} (cash portion)`,
++              category: isPurchase ? 'Purchase' : 'Sale', invoiceId: existing.id,
++              transactionSubtype: cashSubtype, source: 'invoice',
++            },
++          })
++        }
++      } else if (cashTx) {
++        await tx.transaction.delete({ where: { id: cashTx.id } })
++      }
++
++      if (newDue > 0) {
++        if (creditTx) {
++          if (creditTx.amount.toNumber() !== newDue) {
++            await tx.transaction.update({ where: { id: creditTx.id }, data: { amount: newDue } })
++          }
++        } else {
++          await tx.transaction.create({
++            data: {
++              businessId: business.id, partyId: existing.partyId ?? null,
++              type: isPurchase ? 'debit' : 'sale', amount: newDue,
++              description: `Invoice ${existing.invoiceNumber} (credit portion)`,
++              category: isPurchase ? 'Purchase' : 'Sale', invoiceId: existing.id,
++              transactionSubtype: creditSubtype, source: 'invoice',
++            },
++          })
++        }
++      } else if (creditTx) {
++        await tx.transaction.delete({ where: { id: creditTx.id } })
++      }
++
++      // 2b. SalePad Khata ledger rows (if this invoice was created in SalePad
++      // mode) — same numbers, kept in sync so the ledger shows the edited
++      // paid/due amounts.
++      const salePadCash = linked.find((t) => !t.transactionSubtype && t.category === 'Cash Sale')
++      const salePadCredit = linked.find((t) => !t.transactionSubtype && t.category === 'Credit Sale')
++      if (salePadCash) {
++        if (newPaid > 0) {
++          if (salePadCash.amount.toNumber() !== newPaid) {
++            await tx.transaction.update({ where: { id: salePadCash.id }, data: { amount: newPaid } })
++          }
++        } else {
++          await tx.transaction.delete({ where: { id: salePadCash.id } })
++        }
++      }
++      if (salePadCredit) {
++        if (newDue > 0) {
++          if (salePadCredit.amount.toNumber() !== newDue) {
++            await tx.transaction.update({ where: { id: salePadCredit.id }, data: { amount: newDue } })
++          }
++        } else {
++          await tx.transaction.delete({ where: { id: salePadCredit.id } })
++        }
++      }
++
++      // 3. Invoice row — LAST, inside the same transaction.
++      return tx.invoice.update({
++        where: { id },
++        data: updateData,
++        include: { party: true, items: true },
++      })
+     })
+ 
+     return NextResponse.json(serializeDecimals(updated))
+@@ -133,6 +264,16 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+ 
+     const isPurchaseInvoice = invoice.type === 'purchase'
+     const amountDue = invoice.amountDue.toNumber()
++    // §PHASE-A/CRITICAL-2.1 + HIGH-2.2 (symmetry with createInvoice):
++    //   SALE:     creation added (amountDue − overpayment) → void subtracts it
++    //   PURCHASE: creation added (overpayment − amountDue) → void subtracts it
++    // This also correctly reverses LEGACY purchase rows (created before the
++    // sign fix wrongly INCREMENTED by amountDue): for those, overpayment=0 and
++    // this applies −amountDue — the exact reversal of the legacy effect.
++    const overpayment = Math.max(0, invoice.amountPaid.toNumber() - invoice.grandTotal.toNumber())
++    const balanceReversal = isPurchaseInvoice
++      ? amountDue - overpayment
++      : overpayment - amountDue
+ 
+     // §ATOMIC: All reversals in a single transaction.
+     const voided = await db.$transaction(async (tx) => {
+@@ -153,18 +294,34 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+               data: { stock: { decrement: item.quantity } },
+             })
+           } else {
+-            // §RETAIL-AWARE: Check if this was a retail (loose) sale.
+-            // If the item's unitPrice matches the product's retailSalePrice,
+-            // it was a loose sale — only restore looseStock, NOT bulk stock.
+-            const isRetailSale = product.retailEnabled &&
+-              product.retailSalePrice &&
+-              Math.abs(item.unitPrice.toNumber() - product.retailSalePrice.toNumber()) < 0.01
+-
+-            if (isRetailSale) {
+-              // Retail sale: only looseStock was decremented → restore looseStock only
++            // §PHASE-A/HIGH-2.3: retail detection now uses the DURABLE
++            // isRetail flag captured at invoice creation — NOT the old
++            // unitPrice≈retailSalePrice heuristic, which misdetected bulk
++            // sales as retail whenever prices matched or the product's retail
++            // price changed after the sale. Legacy items (isRetail NULL,
++            // created before the column existed) fall back to the product's
++            // CURRENT retail capability flag.
++            const itemIsRetail: boolean = typeof item.isRetail === 'boolean'
++              ? item.isRetail
++              : !!(product.retailEnabled && (product as any).conversionFactor)
++
++            if (itemIsRetail && (product as any).conversionFactor) {
++              // Retail sale: the quantity was consumed from the loose pool
++              // (bulk bags may have been cut open at sale time — the sale's
++              // deduction engine may have converted bags to loose). Return
++              // the quantity to looseStock, then re-bag the overflow
++              // (Loose Overflow Rule, PRD Part 11 §4.1) via the shared
++              // stock engine — total sub-units are restored exactly.
++              const returnedLoose = (product.looseStock || 0) + item.quantity
++              const { bulkStock, looseStock } = normalizeStock({
++                stock: product.stock,
++                looseStock: returnedLoose,
++                conversionFactor: (product as any).conversionFactor,
++                retailUnit: (product as any).retailUnit || null,
++              })
+               await tx.product.update({
+                 where: { id: product.id },
+-                data: { looseStock: { increment: item.quantity } },
++                data: { stock: bulkStock, looseStock },
+               })
+             } else {
+               // Bulk sale: stock was decremented → restore stock
+@@ -177,21 +334,17 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+         }
+       }
+ 
+-      // 2. Reverse party balance by amountDue (the unpaid portion that was added)
+-      // §BALANCE-FIX: Previously only reversed for paymentMode==='credit' and
+-      // reversed by grandTotal. Now reverses by amountDue for ALL sales where
+-      // amountDue > 0 — correctly handling partial cash payments.
+-      // §CONCURRENCY-FIX: Uses atomic `decrement` instead of read-then-write.
++      // 2. Reverse party balance — direction-aware + overpayment-aware
++      // §CONCURRENCY-FIX: atomic signed increment — safe against concurrent updates.
+       let currentPartyBalance: number | null = null
+-      if (invoice.partyId && amountDue > 0) {
++      if (invoice.partyId && balanceReversal !== 0) {
+         const party = await tx.party.findFirst({
+           where: { id: invoice.partyId, businessId: business.id },
+         })
+         if (party) {
+-          // §ATOMIC: decrement is atomic at SQL level — safe against concurrent updates
+           const updated = await tx.party.update({
+             where: { id: party.id },
+-            data: { balance: { decrement: amountDue } },
++            data: { balance: { increment: balanceReversal } },
+             select: { balance: true },
+           })
+           currentPartyBalance = updated.balance.toNumber()
+@@ -208,7 +361,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+           data: {
+             businessId: business.id,
+             partyId: invoice.partyId,
+-            type: 'debit', // money out / reversal
++            type: isPurchaseInvoice ? 'credit' : 'debit', // §PHASE-A: contra entry — sale void = money out; purchase void = money back in
+             amount: invoice.grandTotal,
+             balanceAfter: currentPartyBalance,
+             description: `Invoice ${invoice.invoiceNumber} voided/cancelled`,
+diff --git a/src/app/api/invoices/route.ts b/src/app/api/invoices/route.ts
+index 97ef884..8fa0fdd 100755
+--- a/src/app/api/invoices/route.ts
++++ b/src/app/api/invoices/route.ts
+@@ -1,4 +1,4 @@
+-import { NextRequest, NextResponse } from 'next/server'
++import { after, NextRequest, NextResponse } from 'next/server'
+ import { db, getCurrentBusiness } from '@/lib/db'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ import { createInvoice, InvoiceValidationError } from '@/lib/invoice-service'
+@@ -130,45 +130,42 @@ export async function POST(req: NextRequest) {
+     // §NOTIFICATION-SALE: Call the extracted core function (same logic, testable)
+     const saleNotificationCreated = await createSaleNotification(business.id, invoice)
+ 
+-    // §STEP7-REWARD-OUTBOX: durable post-commit processing. Replaces the old
+-    // fire-and-forget accrueCustomerRewardFromInvoice(...).catch(console.error).
+-    //
+-    // The outbox row was created atomically INSIDE createInvoice's
+-    // $transaction (src/lib/invoice-service.ts). This call invokes
+-    // processOutboxRowForInvoice which:
+-    //   1. finds the outbox row (already committed with the invoice)
+-    //   2. invokes accrueCustomerRewardFromInvoice (idempotent by sourceInvoiceId)
+-    //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
+-    //
+-    // §NON-FATAL: if this fails, the sale remains committed. The outbox row
+-    // stays PENDING/FAILED and the cron worker will retry.
+-    // §NON-BLOCKING: this is fire-and-forget (not awaited) — the response is
+-    // returned immediately. The outbox row is the durable record.
++    // §PHASE-A/CRITICAL-5.1: durable post-commit outbox processing via after().
++    // The outbox rows were created atomically INSIDE createInvoice's
++    // $transaction. after() runs AFTER the response is sent BUT is backed by
++    // the platform's waitUntil (Vercel) — unlike the previous fire-and-forget
++    // floating promise, which could be killed at serverless exit BEFORE the
++    // outbox was processed, leaving rewards silently PENDING (vercel.json
++    // intentionally has no high-frequency cron for this — Vercel Hobby plan
++    // limits). A GitHub Actions cron (.github/workflows/reward-accrual-cron.yml)
++    // drains any missed rows every 15 minutes as the backup path.
+     // §IDEMPOTENCY: CustomerRewardEvent.@@unique([businessId, sourceInvoiceId])
+-    // guarantees at-most-once accrual (idempotent / at-most-once per invoice).
+-    // The outbox row is the at-least-once trigger (the cron + immediate
+-    // handler may both invoke accrual). Together: effectively exactly-once
+-    // business effect.
+-    processOutboxRowForInvoice(business.id, invoice.id)
+-
+-    // §PRODUCT-FEEDBACK-OUTBOX: durable post-commit processing. Replaces the
+-    // old fire-and-forget maybeCreateProductFeedbackForInvoice. The outbox
+-    // row was created atomically INSIDE createInvoice's $transaction
+-    // (src/lib/invoice-service.ts). This call invokes
+-    // processFeedbackOutboxRowForInvoice which:
+-    //   1. finds the outbox row (already committed with the invoice)
+-    //   2. parses the productIds JSON → one ProductFeedback per unique
+-    //      productId (or one generic record when productIds is null/empty)
+-    //   3. marks the outbox row COMPLETED (success) or FAILED (error + attempts++)
+-    //
+-    // §NON-FATAL: if this fails, the sale remains committed. The outbox row
+-    // stays PENDING/FAILED and the cron worker will retry.
+-    // §NON-BLOCKING: fire-and-forget (not awaited) — the response is returned
+-    // immediately. The outbox row is the durable record.
+-    // §IDEMPOTENCY: createProductFeedbackRecord's dedupKey + partial unique
+-    // index guarantees at-most-one active feedback per (party, invoice,
+-    // product) tuple. The outbox row is the at-least-once trigger.
+-    processFeedbackOutboxRowForInvoice(business.id, invoice.id)
++    // guarantees at-most-once accrual per invoice; the outbox row is the
++    // at-least-once trigger. Together: effectively exactly-once business effect.
++    // §FALLBACK: after() throws when the handler is invoked OUTSIDE a request
++    // scope (direct invocation in integration tests / scripts). In that
++    // context there is no serverless-exit risk, so run the post-commit work
++    // inline (awaited) — deterministic and safe. In production (real HTTP)
++    // after() is backed by the platform's waitUntil and never throws.
++    const postCommitOutbox = async () => {
++      try {
++        await processOutboxRowForInvoice(business.id, invoice.id)
++      } catch (e) {
++        // §NON-FATAL: the sale is committed; the outbox row stays PENDING and
++        // the cron backup will retry.
++        console.error('Reward outbox after() processing failed (non-fatal):', e)
++      }
++      try {
++        await processFeedbackOutboxRowForInvoice(business.id, invoice.id)
++      } catch (e) {
++        console.error('Feedback outbox after() processing failed (non-fatal):', e)
++      }
++    }
++    try {
++      after(postCommitOutbox)
++    } catch {
++      await postCommitOutbox()
++    }
+ 
+     const response = NextResponse.json(serializeDecimals(invoice))
+     if (saleNotificationCreated) {
+diff --git a/src/app/api/purchase-orders/[id]/receive/route.ts b/src/app/api/purchase-orders/[id]/receive/route.ts
+index af7fc71..89ea96d 100755
+--- a/src/app/api/purchase-orders/[id]/receive/route.ts
++++ b/src/app/api/purchase-orders/[id]/receive/route.ts
+@@ -4,6 +4,14 @@ import { apiError } from '@/lib/api-error'
+ 
+ // /api/purchase-orders/[id]/receive — mark PO as received and restock items.
+ // Security: verifies the PO belongs to the current business.
++//
++// §PHASE-A/HIGH-3.3: Double-receive guard + atomicity. Previously:
++//   - No status guard → calling receive twice RESTOCKED TWICE (phantom stock).
++//   - The PO status flip + per-item stock updates were separate writes — a
++//     mid-loop failure left the PO un-received with some items restocked.
++// Now: status is verified OUTSIDE the transaction (fast 4xx) AND re-verified
++// INSIDE the $transaction (race guard against two concurrent receive calls);
++// status flip + all stock writes commit or roll back together.
+ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+   try {
+     const { id } = await params
+@@ -18,25 +26,51 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
+     })
+     if (!po) return NextResponse.json({ error: 'Not found in your business' }, { status: 404 })
+ 
+-    await db.purchaseOrder.update({ where: { id }, data: { status: 'received', receivedAt: new Date() } })
++    // §HIGH-3.3: an already-received PO must never restock again.
++    if (po.status === 'received') {
++      return NextResponse.json({ error: 'Purchase order already received' }, { status: 409 })
++    }
++    if (po.status === 'cancelled') {
++      return NextResponse.json({ error: 'Cannot receive a cancelled purchase order' }, { status: 400 })
++    }
++
+     const restocked: any[] = []
+-    for (const it of po.items) {
+-      if (it.matchedProductId) {
+-        // Verify product belongs to this business before incrementing
+-        const product = await db.product.findFirst({
+-      where: { id: it.matchedProductId, businessId: business.id },
+-    })
+-        if (product) {
+-          await db.product.update({ where: { id: it.matchedProductId }, data: { stock: { increment: it.quantity } } })
+-          restocked.push({ productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId })
++
++    await db.$transaction(async (tx) => {
++      // §RACE-GUARD: re-verify INSIDE the transaction. Two concurrent receive
++      // calls both pass the outer check; only the first commits — the loser
++      // throws here and its (duplicate) stock increments roll back.
++      const fresh = await tx.purchaseOrder.findUnique({ where: { id }, select: { status: true } })
++      if (fresh?.status === 'received') {
++        throw new Error('ALREADY_RECEIVED')
++      }
++
++      for (const it of po.items) {
++        if (it.matchedProductId) {
++          // Verify product belongs to this business before incrementing
++          const product = await tx.product.findFirst({
++            where: { id: it.matchedProductId, businessId: business.id },
++          })
++          if (product) {
++            await tx.product.update({ where: { id: it.matchedProductId }, data: { stock: { increment: it.quantity } } })
++            restocked.push({ productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId })
++          }
++        } else {
++          const p = await tx.product.create({ data: { businessId: business.id, name: it.productName, category: it.category, purchasePrice: it.unitPrice, salePrice: it.unitPrice, stock: it.quantity, supplierId: po.supplierId } })
++          restocked.push({ productName: it.productName, quantity: it.quantity, action: 'created', productId: p.id })
+         }
+-      } else {
+-        const p = await db.product.create({ data: { businessId: business.id, name: it.productName, category: it.category, purchasePrice: it.unitPrice, salePrice: it.unitPrice, stock: it.quantity, supplierId: po.supplierId } })
+-        restocked.push({ productName: it.productName, quantity: it.quantity, action: 'created', productId: p.id })
+       }
+-    }
++
++      // §ATOMIC: status flip LAST, inside the same transaction.
++      await tx.purchaseOrder.update({ where: { id }, data: { status: 'received', receivedAt: new Date() } })
++    })
++
+     return NextResponse.json({ received: true, restocked })
+-  } catch (e) {
++  } catch (e: any) {
++    // §HIGH-3.3: concurrent double-receive → 409, not 500.
++    if (String(e?.message).includes('ALREADY_RECEIVED')) {
++      return NextResponse.json({ error: 'Purchase order already received' }, { status: 409 })
++    }
+     return apiError(e, "Request failed")
+   }
+ }
+diff --git a/src/app/api/reports/route.ts b/src/app/api/reports/route.ts
+index 0c3aec0..41162a8 100755
+--- a/src/app/api/reports/route.ts
++++ b/src/app/api/reports/route.ts
+@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
+ import { db, getCurrentBusiness } from '@/lib/db'
+ import { apiError } from '@/lib/api-error'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+-import { parseReportDateRange } from '@/lib/reports-csv'
+ import { computeRangeBounds, type DashboardRange } from '@/lib/date-ranges'
+ 
+ // §VERCEL-LIMIT: Allow up to 30s for report aggregation across many invoices/items
+@@ -62,15 +61,25 @@ export async function GET(req: NextRequest) {
+     const startDate = url.searchParams.get('startDate')
+     const endDate = url.searchParams.get('endDate')
+     dateRange = computeRangeBounds(rangeParam, startDate, endDate)
+-    // §FALLBACK: If 'custom' range had invalid dates, fall back to legacy
+-    // ?start=&end= parsing (or null = all-time).
+-    if (!dateRange) {
+-      dateRange = parseReportDateRange(url.searchParams)
++  }
++  // §PHASE-A/HIGH-4.1: legacy ?start=YYYY-MM-DD&end=YYYY-MM-DD path (GST tab) —
++  // now IST-correct. The old parseReportDateRange parsed these as UTC
++  // midnight, so IST sales made between 00:00–05:30 IST fell outside the
++  // selected day (early-morning sales booked to the wrong day/month). The
++  // date strings are now interpreted as IST calendar days via the shared
++  // computeRangeBounds('custom') (start-of-day IST → end-of-day IST,
++  // reversed inputs auto-swapped). One-sided ranges keep the legacy
++  // semantics: start-only → [start … today(IST)], end-only → [1970-01-01 … end].
++  if (!dateRange) {
++    const startStr = (url.searchParams.get('start') || '').trim()
++    const endStr = (url.searchParams.get('end') || '').trim()
++    if (startStr || endStr) {
++      const istToday = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10)
++      const startDay = startStr.slice(0, 10) || '1970-01-01'
++      const endDay = endStr.slice(0, 10) || istToday
++      // Invalid dates → null (all-time), matching the legacy parser's behavior.
++      dateRange = computeRangeBounds('custom', startDay, endDay)
+     }
+-  } else {
+-    // §LEGACY-PATH: Reports view's own P&L/GST filter sends ?start=&end=
+-    // YYYY-MM-DD strings. Preserved as-is for backward compatibility.
+-    dateRange = parseReportDateRange(url.searchParams)
+   }
+ 
+   // Build the createdAt filter object (undefined = no date filter = all-time)
+diff --git a/src/lib/invoice-service.ts b/src/lib/invoice-service.ts
+index d7d063a..f07a9ac 100755
+--- a/src/lib/invoice-service.ts
++++ b/src/lib/invoice-service.ts
+@@ -3,6 +3,7 @@ import { db } from '@/lib/db'
+ import { generateToken, generateInvoiceNumber } from '@/lib/utils'
+ import { recalculatePartyGrade } from '@/lib/grade-calculator'
+ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
++import { hasEnoughLooseStock, getTotalInSubUnits, processLooseSale, type ProductStock } from '@/lib/stock-engine'
+ 
+ // §P16-STEP3.8.1: Per-business async mutex for serializing invoice creation.
+ //
+@@ -134,6 +135,12 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+     ? body.saleOperationId
+     : null
+ 
++  // §STOCK-DIRECTION: Sale → decrement stock; Purchase → increment stock.
++  // (§PHASE-A: hoisted here because the per-item retail detection in
++  // serverItems below also needs to know the invoice direction.)
++  const invoiceType = body.type || 'sales'
++  const isPurchase = invoiceType === 'purchase'
++
+   // §INPUT-VALIDATION: Validate items — quantity, price, discount, gstRate
+   // must be finite numbers. Reject NaN, Infinity, negative values.
+   // This runs BEFORE the mutex (pure validation, no DB access).
+@@ -238,7 +245,7 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+   const _products = _productIds.length > 0
+     ? await db.product.findMany({
+         where: { id: { in: _productIds }, businessId: business.id },
+-        select: { id: true, name: true, purchasePrice: true },
++        select: { id: true, name: true, purchasePrice: true, retailEnabled: true, conversionFactor: true },
+       })
+     : []
+   const productNameMap = Object.fromEntries(_products.map((p) => [p.id, p.name]))
+@@ -246,6 +253,13 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+   const productPurchasePriceMap = Object.fromEntries(
+     _products.map((p) => [p.id, p.purchasePrice.toNumber()])
+   )
++  // §PHASE-A/HIGH-2.3: per-product retail capability map — the SAME condition
++  // that drives the fractional deduction engine below (retailEnabled &&
++  // conversionFactor). Snapshot at creation time; captured durably on each
++  // InvoiceItem so invoice VOID can reverse stock without price heuristics.
++  const productRetailMap: Record<string, boolean> = Object.fromEntries(
++    _products.map((p) => [p.id, !!(p as any).retailEnabled && !!(p as any).conversionFactor])
++  )
+ 
+   // §STEP-1: Calculate per-item line totals (server-authoritative)
+   const serverItems = items.map((i: any) => {
+@@ -254,10 +268,14 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+     const itemDiscount = Number(i.discount) || 0
+     const gstRate = Math.min(100, Math.max(0, Number(i.gstRate) || 0))
+     const lineTotal = Math.max(0, qty * unitPrice - itemDiscount)
++    // §PHASE-A/HIGH-2.3: retail (loose-sale) flag captured at CREATION time —
++    // the authoritative metadata used by invoice VOID to reverse stock.
++    const _isRetail = !isPurchase && !!i.productId && productRetailMap[i.productId] === true
+     return {
+       ...i,
+       _serverTotal: lineTotal,
+       _serverGstRate: gstRate,
++      _isRetail,
+       _serverName: i.name || (i.productId ? productNameMap[i.productId] : undefined) || 'Unnamed Product',
+     }
+   })
+@@ -318,10 +336,6 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+   const amountDue = Math.max(0, grandTotal - amountPaid)
+   const status = amountDue <= 0 ? 'paid' : amountPaid > 0 ? 'partial' : 'unpaid'
+ 
+-  // §STOCK-DIRECTION: Sale → decrement stock; Purchase → increment stock.
+-  const invoiceType = body.type || 'sales'
+-  const isPurchase = invoiceType === 'purchase'
+-
+   // §STOCK-VALIDATION + §PRODUCT-OWNERSHIP: Check stock AND verify product
+   // belongs to the authenticated business. NEVER continue silently if a
+   // product is not found — that would allow foreign products in invoices.
+@@ -339,7 +353,20 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+         }
+         const qty = Number(item.quantity)
+         const isRetailSale = (product as any).retailEnabled && (product as any).conversionFactor
+-        if (!isRetailSale) {
++        if (isRetailSale) {
++          // §PHASE-A/HIGH-3.1: retail (loose) sale — validate TOTAL stock in
++          // sub-units (bulk × conversionFactor + loose). Previously retail
++          // items skipped stock validation entirely, allowing NEGATIVE stock.
++          const productStock: ProductStock = {
++            stock: product.stock,
++            looseStock: (product as any).looseStock || 0,
++            conversionFactor: (product as any).conversionFactor,
++            retailUnit: (product as any).retailUnit || null,
++          }
++          if (!hasEnoughLooseStock(productStock, qty)) {
++            throw new InvoiceValidationError(`Insufficient stock for "${product.name}". Available: ${getTotalInSubUnits(productStock)} ${(product as any).retailUnit || 'units'}, Requested: ${qty}`)
++          }
++        } else {
+           // Bulk sale — check if enough stock
+           if (product.stock < qty) {
+             throw new InvoiceValidationError(`Insufficient stock for "${product.name}". Available: ${product.stock} ${product.unit}, Requested: ${qty}`)
+@@ -444,6 +471,8 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+               discount: Number(i.discount) || 0,
+               gstRate: i._serverGstRate,
+               total: i._serverTotal, // §SERVER-AUTHORITATIVE: use server-calculated total
++              // §PHASE-A/HIGH-2.3: durable retail-sale flag for void reversal.
++              isRetail: i._isRetail === true,
+               // §P16-STEP2: Snapshot the product's purchasePrice at sale time.
+               // This ensures Reports P&L COGS uses the HISTORICAL cost (not the
+               // current mutable product.purchasePrice). NULL for items without
+@@ -484,34 +513,36 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+             // §SALE: Stock DECREASES — retail or bulk
+             const isRetailSale = (product as any).retailEnabled && (product as any).conversionFactor
+             if (isRetailSale) {
+-              // PRD Part 11 §3.1: Fractional deduction engine
+-              const factor = (product as any).conversionFactor
+-              let bulkStock = product.stock
+-              let looseStock = (product as any).looseStock || 0
+-              let remaining = qty
+-              if (looseStock >= remaining) {
+-                looseStock -= remaining
+-                remaining = 0
+-              } else {
+-                remaining -= looseStock
+-                looseStock = 0
++              // PRD Part 11 §3.1: Fractional deduction engine — now the SHARED,
++              // tested implementation from src/lib/stock-engine.ts (replaces the
++              // duplicated inline copy).
++              // §PHASE-A/HIGH-3.1: enforce sufficiency INSIDE the transaction
++              // too — under multi-instance concurrency (serverless), the outer
++              // pre-validation may have raced against another sale.
++              const productStock: ProductStock = {
++                stock: product.stock,
++                looseStock: (product as any).looseStock || 0,
++                conversionFactor: (product as any).conversionFactor,
++                retailUnit: (product as any).retailUnit || null,
+               }
+-              while (remaining > 0 && bulkStock > 0) {
+-                bulkStock -= 1
+-                looseStock += factor
+-                if (looseStock >= remaining) {
+-                  looseStock -= remaining
+-                  remaining = 0
+-                } else {
+-                  remaining -= looseStock
+-                  looseStock = 0
+-                }
++              if (!hasEnoughLooseStock(productStock, qty)) {
++                throw new InvoiceValidationError(
++                  `Insufficient stock for "${product.name}". Available: ${getTotalInSubUnits(productStock)} ${(product as any).retailUnit || 'units'}, Requested: ${qty}`
++                )
+               }
++              const { bulkStock, looseStock } = processLooseSale(productStock, qty)
+               await tx.product.update({
+                 where: { id: item.productId },
+                 data: { stock: bulkStock, looseStock },
+               })
+             } else {
++              // §PHASE-A/HIGH-3.1: bulk sufficiency also re-checked inside the
++              // transaction (race safety), then decrement.
++              if (product.stock < qty) {
++                throw new InvoiceValidationError(
++                  `Insufficient stock for "${product.name}". Available: ${product.stock} ${product.unit}, Requested: ${qty}`
++                )
++              }
+               // Normal bulk sale — decrement stock
+               await tx.product.update({
+                 where: { id: item.productId },
+@@ -522,22 +553,29 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+         }
+       }
+ 
+-      // 3. Update party balance for the UNPAID portion
+-      // §BALANCE-FIX: The party balance must reflect the amount the customer
+-      // still owes (amountDue), regardless of paymentMode. Previously this
+-      // only ran for paymentMode==='credit' — which meant partial cash
+-      // payments (amountPaid < grandTotal) left the customer's balance at 0
+-      // even though they owed amountDue. Now we update by amountDue:
+-      //   - Credit sale (amountPaid=0): amountDue=grandTotal → balance += grandTotal
+-      //   - Partial cash (amountPaid<grandTotal): balance += amountDue
+-      //   - Full cash (amountPaid=grandTotal): amountDue=0 → no change
+-      // §OWNERSHIP: Party ownership verified BEFORE the transaction. Using
+-      // updateMany with businessId as an extra safety net.
+-      if (body.partyId && amountDue > 0) {
+-        await tx.party.updateMany({
+-          where: { id: body.partyId, businessId: business.id },
+-          data: { balance: { increment: amountDue } },
+-        })
++      // 3. Update party balance — direction-aware, overpayment-aware
++      // §PHASE-A/CRITICAL-2.1 + HIGH-2.2 (Vyapar/Khata-style convention):
++      //   positive balance = party owes US (receivable)
++      //   negative balance = WE owe the party (payable)
++      //   SALE:     balance += amountDue − overpayment
++      //             (customer owes the unpaid part; any excess paid is an
++      //              ADVANCE we owe back — previously silently lost)
++      //   PURCHASE: balance += overpayment − amountDue
++      //             (we owe the supplier the unpaid part — previously the
++      //              WRONG SIGN was applied, making a supplier payable look
++      //              like the supplier owed us; excess paid to a supplier is
++      //              an advance WE hold with them)
++      const overpayment = Math.max(0, amountPaid - grandTotal)
++      if (body.partyId) {
++        const balanceDelta = isPurchase
++          ? overpayment - amountDue
++          : amountDue - overpayment
++        if (balanceDelta !== 0) {
++          await tx.party.updateMany({
++            where: { id: body.partyId, businessId: business.id },
++            data: { balance: { increment: balanceDelta } },
++          })
++        }
+       }
+ 
+       // 4. Create transaction record(s)
+diff --git a/src/lib/reports-csv.ts b/src/lib/reports-csv.ts
+index 5e65640..56fa01d 100755
+--- a/src/lib/reports-csv.ts
++++ b/src/lib/reports-csv.ts
+@@ -376,24 +376,29 @@ export function computeGstRangeDates(
+   customStart: string,
+   customEnd: string
+ ): { start: string; end: string } {
+-  const now = new Date()
+-  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
++  // §PHASE-A/HIGH-4.1: GST presets must use IST "today" — the app targets
++  // Indian shopkeepers. Between 00:00–05:30 IST, UTC "today" is still
++  // YESTERDAY, which put GST month/quarter presets on the wrong day (and,
++  // on the 1st of a month, the wrong MONTH). Compute the preset boundaries
++  // against the IST calendar.
++  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
++  const today = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()))
+ 
+   switch (range) {
+     case 'month': {
+-      const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
++      const start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 1))
+       return { start: start.toISOString().split('T')[0], end: today.toISOString().split('T')[0] }
+     }
+     case 'last_month': {
+       // §LAST-MONTH: Full previous calendar month
+-      const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1))
+-      const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)) // last day of previous month
++      const start = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth() - 1, 1))
++      const end = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), 0)) // last day of previous month
+       return { start: start.toISOString().split('T')[0], end: end.toISOString().split('T')[0] }
+     }
+     case 'quarter': {
+       // §QUARTER: Current calendar quarter (Q1=Jan-Mar, Q2=Apr-Jun, etc.)
+-      const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3
+-      const start = new Date(Date.UTC(now.getUTCFullYear(), quarterStartMonth, 1))
++      const quarterStartMonth = Math.floor(istNow.getUTCMonth() / 3) * 3
++      const start = new Date(Date.UTC(istNow.getUTCFullYear(), quarterStartMonth, 1))
+       return { start: start.toISOString().split('T')[0], end: today.toISOString().split('T')[0] }
+     }
+     case 'custom':
+diff --git a/src/lib/stock-engine.ts b/src/lib/stock-engine.ts
+index d4a2b3a..c89bef7 100755
+--- a/src/lib/stock-engine.ts
++++ b/src/lib/stock-engine.ts
+@@ -1,7 +1,7 @@
+ // PRD Part 11 §3-4: Fractional Deduction Engine
+ // Auto bulk-to-loose conversion + edge-case overflow validation
+ 
+-interface ProductStock {
++export interface ProductStock {
+   stock: number // bulk stock (bags)
+   looseStock: number // loose stock (kg)
+   conversionFactor: number | null // 1 bag = 25 kg
+diff --git a/tests/unit/concurrent-payments.test.ts b/tests/unit/concurrent-payments.test.ts
+index 7226abb..b0d0f68 100755
+--- a/tests/unit/concurrent-payments.test.ts
++++ b/tests/unit/concurrent-payments.test.ts
+@@ -7,6 +7,11 @@
+  * under concurrent access. The actual concurrency is tested at the SQL level
+  * (Prisma's increment/decrement translates to UPDATE SET balance = balance ± n,
+  * which is atomic). This test verifies the LOGIC is correct.
++ *
++ * §PHASE-A/CRITICAL-2.1: purchase invoice party-balance updates now use a
++ * SIGNED delta (Vyapar/Khata convention: +ve balance = party owes US,
++ * −ve = WE owe the party). A credit purchase DECREASES the balance by
++ * amountDue — payable is now negative.
+  */
+ export {}
+ 
+@@ -35,13 +40,29 @@ function approxEqual(a: number, b: number, tolerance = 0.01): boolean {
+ // The key property: each update reads the CURRENT balance and applies the delta.
+ // Multiple concurrent updates are serialized by the database — no lost updates.
+ function simulateAtomicUpdate(currentBalance: number, type: 'credit' | 'debit', amount: number): number {
++  // Manual /api/transactions payment semantics (NOT touched by §PHASE-A):
+   // credit (money in) → decrement receivable balance
+   // debit (money out) → increment payable balance
++  // (§PHASE-A note: the manual path's own debit→increment convention is a
++  //  separate pre-existing behavior, out of scope for the invoice sign fix.)
+   if (type === 'credit') return currentBalance - amount
+   if (type === 'debit') return currentBalance + amount
+   return currentBalance
+ }
+ 
++// ─── Simulate the invoice-service purchase party-balance update ──────
++// §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
++// Convention (Vyapar/Khata): +ve balance = party owes US; −ve = WE owe party.
++// A purchase invoice applies the SIGNED delta `overpayment − amountDue` via
++// the SAME atomic Prisma pattern (`balance: { increment: balanceDelta }`),
++// so a normal credit purchase (overpayment = 0) DECREASES the balance by
++// amountDue. The OLD code incremented (wrong sign — supplier payable looked
++// like the supplier owed us).
++function simulatePurchaseUpdate(currentBalance: number, amountDue: number, overpayment = 0): number {
++  const balanceDelta = overpayment - amountDue
++  return currentBalance + balanceDelta // atomic: reads CURRENT balance, applies signed delta
++}
++
+ // ─── Tests ─────────────────────────────────────────────────────────────────
+ 
+ console.log('\n🧪 Concurrent Payment Safety Tests\n')
+@@ -71,28 +92,30 @@ console.log('\nTest 2: Same credits in reverse order — same result')
+   assert(approxEqual(balance, 500), `final balance = 500 (order-independent)`)
+ }
+ 
+-// Test 3: Concurrent debits — balance increases correctly
+-console.log('\nTest 3: Concurrent debits (purchases) — balance increases')
++// Test 3: Concurrent debits — payable balance decreases correctly
++console.log('\nTest 3: Concurrent debits (purchases) — payable balance decreases')
+ {
+   // Initial balance = 0 (supplier, we owe nothing)
+   // Two purchases on credit: 500 + 300
+-  // Expected: 0 + 500 + 300 = 800 (we now owe 800)
++  // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
++  // Expected: 0 − 500 − 300 = −800 (we now owe 800; balance = −800)
+   let balance = 0
+-  balance = simulateAtomicUpdate(balance, 'debit', 500)
+-  balance = simulateAtomicUpdate(balance, 'debit', 300)
+-  assert(approxEqual(balance, 800), `final balance = 800 (got ${balance})`)
++  balance = simulatePurchaseUpdate(balance, 500) // Purchase 1 (credit)
++  balance = simulatePurchaseUpdate(balance, 300) // Purchase 2 (credit)
++  assert(approxEqual(balance, -800), `final balance = -800 (got ${balance})`)
+ }
+ 
+ // Test 4: Mixed credit and debit — net effect correct
+ console.log('\nTest 4: Mixed credit + debit — net effect correct')
+ {
+-  // Initial = 1000
++  // Initial = 1000 (customer owes us 1000)
+   // Credit 300 (payment received) → 700
+-  // Debit 200 (new purchase on credit) → 900
++  // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
++  // Debit 200 (new purchase on credit) → 700 − 200 = 500
+   let balance = 1000
+   balance = simulateAtomicUpdate(balance, 'credit', 300)
+-  balance = simulateAtomicUpdate(balance, 'debit', 200)
+-  assert(approxEqual(balance, 900), `final balance = 900 (got ${balance})`)
++  balance = simulatePurchaseUpdate(balance, 200)
++  assert(approxEqual(balance, 500), `final balance = 500 (got ${balance})`)
+ }
+ 
+ // Test 5: Many concurrent payments — all applied
+diff --git a/tests/unit/phase16-step3.1-behavioral.test.ts b/tests/unit/phase16-step3.1-behavioral.test.ts
+index ba70eff..2a5ce4a 100755
+--- a/tests/unit/phase16-step3.1-behavioral.test.ts
++++ b/tests/unit/phase16-step3.1-behavioral.test.ts
+@@ -150,7 +150,7 @@ async function main() {
+ 
+   // ═══════════════════════════════════════════════════════════════════════
+   // §SCENARIO-F: Partial purchase ₹4,000 (₹2,000 paid, ₹2,000 credit)
+-  // Expected: Cash Out=₹2,000, Payable=₹2,000, Purchase total=₹4,000
++  // Expected: Cash Out=₹2,000, Payable=₹2,000 (balance = −₹2,000), Purchase total=₹4,000
+   // ═══════════════════════════════════════════════════════════════════════
+   console.log('\n  SCENARIO F — Partial purchase ₹4k (₹2k cash, ₹2k credit):')
+   {
+@@ -163,9 +163,16 @@ async function main() {
+     // Cash portion amount = amountPaid
+     assert(invoicesSrc.includes('amount: amountPaid') || invoicesSrc.includes('amount: amountDue'),
+       'F: Cash transaction amount = amountPaid, credit transaction amount = amountDue')
+-    // Party balance updated by amountDue (the unpaid portion only)
+-    assert(invoicesSrc.includes('balance: { increment: amountDue }'),
+-      'F: Party balance incremented by amountDue (payable = amountDue, not grandTotal)')
++    // Party balance updated by the direction-aware SIGNED delta — driven by
++    // amountDue (the unpaid portion only), never grandTotal.
++    // §PHASE-A/CRITICAL-2.1: purchase sign fixed — payable is now negative.
++    assert(
++      invoicesSrc.includes('const balanceDelta = isPurchase\n          ? overpayment - amountDue\n          : amountDue - overpayment') ||
++        (invoicesSrc.includes('isPurchase') &&
++          invoicesSrc.includes('overpayment - amountDue') &&
++          invoicesSrc.includes('balance: { increment: balanceDelta }')),
++      'F: Party balance updated by amountDue-based signed delta (sale: += amountDue − overpayment; purchase: −= amountDue), not grandTotal'
++    )
+   }
+ 
+   // ═══════════════════════════════════════════════════════════════════════

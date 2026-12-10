@@ -263,17 +263,35 @@ export function KhataView() {
       {/* PRD Part 38 §3.2: Horizontal Grade Filter Bar
           §DYNAMIC-GRADES: Only render chips for grades that ACTUALLY EXIST
           in the current customer list. Hides empty grades to save UI space.
-          §SUPPLIER-EXCLUSION: Grades are extracted from customers only. */}
+          §SUPPLIER-EXCLUSION: Grades are extracted from customers only.
+          §GRADE-COLORS: Restore per-grade color coding on active chips (A=emerald, B=teal, C=amber, D=orange, E=red) */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
         <div className="ios-segmented flex-1 min-w-0" role="radiogroup" aria-label={t('khata.gradeFilter')}>
           <button role="radio" aria-checked={effectiveGradeFilter === 'all'} onClick={() => setGradeFilter('all')} className={`ios-segmented-btn ${effectiveGradeFilter === 'all' ? 'data-[active]="true"' : ''}`}>
             All Grades
           </button>
-          {availableGrades.map((g) => (
-            <button key={g} role="radio" aria-checked={effectiveGradeFilter === g} onClick={() => setGradeFilter(g)} className={`ios-segmented-btn ${effectiveGradeFilter === g ? 'data-[active]="true"' : ''}`}>
-              {g} Quality
-            </button>
-          ))}
+          {availableGrades.map((g) => {
+            const gradeColors: Record<string, { bg: string; color: string }> = {
+              A: { bg: 'oklch(0.6 0.15 152 / 0.15)', color: 'oklch(0.6 0.15 152)' },      // emerald
+              B: { bg: 'oklch(0.6 0.1 180 / 0.15)', color: 'oklch(0.6 0.1 180)' },        // teal
+              C: { bg: 'oklch(0.75 0.15 85 / 0.15)', color: 'oklch(0.75 0.15 85)' },      // amber
+              D: { bg: 'oklch(0.7 0.15 45 / 0.15)', color: 'oklch(0.7 0.15 45)' },        // orange
+              E: { bg: 'oklch(0.6 0.2 25 / 0.15)', color: 'oklch(0.6 0.2 25)' },          // red
+            }
+            const colors = gradeColors[g] ?? gradeColors.B
+            return (
+              <button
+                key={g}
+                role="radio"
+                aria-checked={effectiveGradeFilter === g}
+                onClick={() => setGradeFilter(g)}
+                className={`ios-segmented-btn ${effectiveGradeFilter === g ? 'data-[active]="true"' : ''}`}
+                style={effectiveGradeFilter === g ? { backgroundColor: colors.bg, color: colors.color } as React.CSSProperties : undefined}
+              >
+                {g} Quality
+              </button>
+            )
+          })}
         </div>
       </div>
 

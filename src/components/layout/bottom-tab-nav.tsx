@@ -106,7 +106,7 @@ export function BottomTabNav() {
               <button
                 key={tab.id}
                 onClick={() => handleTab(tab.id)}
-                className="flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[48px] relative group px-1 tactile"
+                className="flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[48px] relative group px-1 hover:bg-muted/30"
                 aria-label={t(tab.labelKey)}
                 aria-current={isActive ? 'page' : undefined}
               >
@@ -166,7 +166,7 @@ export function BottomTabNav() {
               <div className="ios-grabber" />
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-semibold">{t('more.title')}</h3>
-                <button onClick={() => setMoreOpen(false)} className="w-8 h-8 rounded-full hover:bg-muted flex items-center justify-center tactile" aria-label={t('more.close')}>
+                <button onClick={() => setMoreOpen(false)} className="w-8 h-8 rounded-full hover:bg-muted flex items-center justify-center" aria-label={t('more.close')}>
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -184,7 +184,7 @@ export function BottomTabNav() {
                           <button
                             key={item.id}
                             onClick={() => pickMore(item.id)}
-                            className="flex flex-col items-center gap-1.5 p-2 rounded-2xl hover:bg-muted active:scale-95 transition-all min-h-[88px] justify-center tactile"
+                            className="flex flex-col items-center gap-1.5 p-2 rounded-2xl hover:bg-muted active:scale-95 transition-all min-h-[76px] justify-center"
                           >
                             <span className={`w-10 h-10 rounded-xl flex items-center justify-center ${item.color}`}>
                               <Icon className="w-4.5 h-4.5" />

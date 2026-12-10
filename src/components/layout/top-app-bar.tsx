@@ -69,7 +69,7 @@ export function TopAppBar() {
           <Button
             variant="ghost"
             size="icon"
-            className="h-10 w-10 rounded-full tactile"
+            className="h-10 w-10 rounded-full hover:bg-muted"
             onClick={() => setShowSearch(true)}
             aria-label={t('common.search')}
           >
@@ -79,7 +79,7 @@ export function TopAppBar() {
           <Button
             variant="ghost"
             size="icon"
-            className="h-10 w-10 rounded-full relative tactile"
+            className="h-10 w-10 rounded-full relative hover:bg-muted"
             onClick={() => setActiveView('notifications')}
             aria-label={t('header.notifications')}
           >
@@ -96,7 +96,7 @@ export function TopAppBar() {
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-10 w-10 rounded-full tactile"
+                className="h-10 w-10 rounded-full hover:bg-muted"
                 aria-label={t('lang.pick')}
               >
                 <span className="text-xs font-bold text-primary">
@@ -115,7 +115,7 @@ export function TopAppBar() {
                     setLanguage(lang)
                     apiPut('/api/app-settings', { language: lang }).catch(() => {})
                   }}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm transition-colors tactile ${
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm transition-colors ${
                     language === lang
                       ? 'bg-primary/10 text-primary font-semibold'
                       : 'hover:bg-muted text-foreground'
@@ -133,7 +133,7 @@ export function TopAppBar() {
             <Button
               variant="ghost"
               size="icon"
-              className="h-10 w-10 rounded-full tactile"
+              className="h-10 w-10 rounded-full hover:bg-muted"
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
               aria-label={t('common.toggleTheme')}
             >

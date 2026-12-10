@@ -1,0 +1,2619 @@
+diff --git a/prisma/migrations/20261208100000_add_invoice_paid_at/migration.sql b/prisma/migrations/20261208100000_add_invoice_paid_at/migration.sql
+new file mode 100644
+index 0000000..2790518
+--- /dev/null
++++ b/prisma/migrations/20261208100000_add_invoice_paid_at/migration.sql
+@@ -0,0 +1,10 @@
++-- §PHASE-B/HIGH-1.3: Invoice.paidAt — timestamp when the invoice was FIRST
++-- fully paid (status → 'paid'). Authoritative source for the A–E quality
++-- grade's avgPaymentDays (previously proxied by Date.now() at recalc time,
++-- inflating payment speed on every recalculation and drifting worse daily).
++--
++-- Nullable: NULL for unpaid/partial invoices AND legacy paid rows (created
++-- before this column — grade-calculator falls back to updatedAt for those).
++-- No backfill: writing a guessed payment date into financial history would
++-- be worse than the documented one-time approximation.
++ALTER TABLE "Invoice" ADD COLUMN     "paidAt" TIMESTAMP(3);
+diff --git a/prisma/schema.dev.prisma b/prisma/schema.dev.prisma
+index 3014e7c..0293b43 100755
+--- a/prisma/schema.dev.prisma
++++ b/prisma/schema.dev.prisma
+@@ -459,6 +459,10 @@ model Invoice {
+   // §P16-STEP3.8.1: NO standalone @unique — only composite (businessId, saleOperationId).
+   // Tenant-scoped: Business A and Business B can independently reuse the same saleOperationId.
+   saleOperationId String?
++  // §PHASE-B/HIGH-1.3: timestamp when this invoice was FIRST fully paid —
++  // mirrors prisma/schema.prisma (see the production schema for the full
++  // rationale: authoritative avgPaymentDays for A–E grading).
++  paidAt          DateTime?
+   createdAt       DateTime @default(now())
+   updatedAt       DateTime @updatedAt
+ 
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 46c5d0d..e75f4b0 100755
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -565,6 +565,16 @@ model Invoice {
+   // is unique. This allows Business A and Business B to independently use the
+   // same saleOperationId without conflict (tenant-scoped idempotency).
+   saleOperationId     String?
++  // §PHASE-B/HIGH-1.3: timestamp when this invoice was FIRST fully paid
++  // (status → 'paid'). NULL for unpaid/partial. Authoritative source for the
++  // A–E quality grade's avgPaymentDays — previously the grade calculator
++  // proxied "paid date" with Date.now() at recalc time, which inflated the
++  // average on every recalculation and made payment speed drift worse each
++  // day. Cleared back to NULL if a payment edit makes the invoice partial
++  // again; re-set to the NEW full-payment time when it returns to 'paid'.
++  // Legacy paid rows (created before this column) stay NULL — the grade
++  // calculator falls back to updatedAt as a one-time approximation.
++  paidAt              DateTime?
+   createdAt           DateTime @default(now())
+   updatedAt           DateTime @updatedAt
+ 
+diff --git a/src/app/api/customer-orders/[id]/status/route.ts b/src/app/api/customer-orders/[id]/status/route.ts
+index fba3442..8ac611f 100755
+--- a/src/app/api/customer-orders/[id]/status/route.ts
++++ b/src/app/api/customer-orders/[id]/status/route.ts
+@@ -4,6 +4,7 @@ import { generateSearchTags } from '@/lib/transliteration'
+ import { apiError } from '@/lib/api-error'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ import { processOutboxRowForInvoice } from '@/lib/reward-outbox'
++import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
+ 
+ /**
+  * PATCH /api/customer-orders/[id]/status — update order status.
+@@ -75,7 +76,15 @@ export async function PATCH(
+       ...updated,
+       items: updated.items ? JSON.parse(updated.items) : [],
+     }))
+-  } catch (e) {
++  } catch (e: any) {
++    // §PHASE-B/HIGH-1.2: credit-limit rejection from syncCompletedOrder's
++    // in-transaction guard → surface as 400 (client decision needed), not 500.
++    if (String(e?.message || '').startsWith('CREDIT_LIMIT_EXCEEDED')) {
++      return NextResponse.json(
++        { error: String(e.message).replace('CREDIT_LIMIT_EXCEEDED: ', '') },
++        { status: 400 }
++      )
++    }
+     console.error('Order status update error:', e)
+     return apiError(e, "Request failed")
+   }
+@@ -193,6 +202,29 @@ async function syncCompletedOrder(order: any, businessId: string) {
+     // For COD (credit): customer owes us → balance increases.
+     // For Prepaid: customer already paid → balance stays the same.
+     if (!isPrepaid) {
++      // §PHASE-B/HIGH-1.2: COD is a full-credit sale — enforce the party's
++      // credit limit (fresh read INSIDE the transaction). Blocked → throw,
++      // which rolls back the whole completion; the order stays in its
++      // previous status and the merchant sees the reason. Null limit never
++      // blocks; limit 0 blocks any COD order.
++      const freshParty = await tx.party.findFirst({
++        where: { id: party.id, businessId },
++        select: { name: true, balance: true, creditLimit: true },
++      })
++      if (freshParty) {
++        const codAmount = order.grandTotal.toNumber()
++        const codCheck = checkCreditLimitExposure({
++          currentBalance: freshParty.balance.toNumber(),
++          additionalExposure: codAmount,
++          creditLimit: freshParty.creditLimit?.toNumber() ?? null,
++        })
++        if (codCheck.blocked) {
++          throw new Error(
++            'CREDIT_LIMIT_EXCEEDED: ' +
++              creditLimitErrorMessage({ partyName: freshParty.name, operation: 'this COD online order' }, codCheck, codAmount)
++          )
++        }
++      }
+       await tx.party.update({
+         where: { id: party.id },
+         data: { balance: { increment: order.grandTotal } },
+diff --git a/src/app/api/dashboard/route.ts b/src/app/api/dashboard/route.ts
+index e246774..bcbb516 100755
+--- a/src/app/api/dashboard/route.ts
++++ b/src/app/api/dashboard/route.ts
+@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
+ import { apiError } from '@/lib/api-error'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ import { computeRangeBounds, calendarMonthStartIST, calendarTodayStartIST, computeBuckets, type DashboardRange } from '@/lib/date-ranges'
++import { computeSalesMixAmounts } from '@/lib/sales-mix'
+ 
+ // GET /api/dashboard?range=1d|2d|3d|5d|7d|1m|3m|6m|1y|custom&startDate=...&endDate=...
+ //
+@@ -172,9 +173,13 @@ export async function GET(req: NextRequest) {
+       //   range_sales        = SUM(grandTotal) — what customer paid (incl. GST, after discount)
+       //   range_net_revenue  = SUM(subtotal - discountAmount) — pre-tax, post-discount
+       // Total Sales card shows range_sales; Total Revenue card shows range_net_revenue.
++      // §PHASE-B/HIGH-4.2: range_cash_sales / range_credit_sales split the
++      // sales into cash-at-sale-time (SUM amountPaid) vs credit extended
++      // (SUM amountDue) — same formula as computeSalesMixAmounts.
+       db.$queryRaw<Array<{
+         today_sales: bigint; monthly_sales: bigint; range_sales: bigint;
+         range_net_revenue: bigint; range_discount: bigint;
++        range_cash_sales: bigint; range_credit_sales: bigint;
+         total_count: bigint; paid_count: bigint
+       }>>`
+         SELECT
+@@ -183,6 +188,8 @@ export async function GET(req: NextRequest) {
+           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "grandTotal" ELSE 0 END), 0) AS range_sales,
+           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "subtotal" - "discountAmount" ELSE 0 END), 0) AS range_net_revenue,
+           COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "discountAmount" ELSE 0 END), 0) AS range_discount,
++          COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "amountPaid" ELSE 0 END), 0) AS range_cash_sales,
++          COALESCE(SUM(CASE WHEN "createdAt" >= ${rangeStart} AND "createdAt" <= ${rangeEnd} THEN "amountDue" ELSE 0 END), 0) AS range_credit_sales,
+           COUNT(*) AS total_count,
+           COUNT(CASE WHEN status = 'paid' THEN 1 END) AS paid_count
+         FROM "Invoice"
+@@ -197,6 +204,8 @@ export async function GET(req: NextRequest) {
+       //   - credit_sale (receivable, not cash received)
+       //   - sale_invoice (revenue, not a cash-in transaction type)
+       //   - any other non-cash credit event
++      // §PHASE-B/HIGH-4.2: walk_in_cash_sale ADDED — walk-in POS cash was
++      // previously invisible to Cash-In (no Transaction row existed).
+       // Legacy NULL-subtype credit rows are separated into legacy_collection_sum
+       // for disclosure (not counted as authoritative Cash Collected).
+       // §P16-VERIFY-3 (Option C): expense_sum SEPARATES authoritative OpEx from
+@@ -211,7 +220,7 @@ export async function GET(req: NextRequest) {
+       }>>`
+         SELECT
+           COALESCE(SUM(CASE WHEN type = 'credit' AND "transactionSubtype" IN (
+-            'manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid'
++            'manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'
+           ) THEN amount ELSE 0 END), 0) AS collection_sum,
+           COALESCE(SUM(CASE WHEN type = 'credit' AND "transactionSubtype" IS NULL THEN amount ELSE 0 END), 0) AS legacy_collection_sum,
+           COALESCE(SUM(CASE
+@@ -227,7 +236,7 @@ export async function GET(req: NextRequest) {
+       // §LIST-QUERIES: Top debtors + recent transactions + chart trend data
+       db.party.findMany({ where: { ...bizWhere, balance: { gt: 0 } }, select: { id: true, name: true, balance: true, qualityGrade: true }, orderBy: { balance: 'desc' }, take: 5 }),
+       db.transaction.findMany({ where: bizWhere, select: { id: true, type: true, amount: true, createdAt: true, balanceAfter: true, partyId: true, invoiceId: true, party: { select: { id: true, name: true, balance: true, openingBalance: true } } }, orderBy: { createdAt: 'desc' }, take: 8 }),
+-      db.invoice.findMany({ where: { ...voidExclude, createdAt: { gte: rangeStart, lte: rangeEnd } }, select: { grandTotal: true, subtotal: true, discountAmount: true, createdAt: true, paymentMode: true, partyId: true, party: { select: { name: true } }, items: { select: { productId: true, name: true, total: true, quantity: true, purchasePriceSnapshot: true } } }, orderBy: { createdAt: 'asc' } }),
++      db.invoice.findMany({ where: { ...voidExclude, createdAt: { gte: rangeStart, lte: rangeEnd } }, select: { grandTotal: true, subtotal: true, discountAmount: true, amountPaid: true, amountDue: true, createdAt: true, paymentMode: true, partyId: true, party: { select: { name: true } }, items: { select: { productId: true, name: true, total: true, quantity: true, purchasePriceSnapshot: true } } }, orderBy: { createdAt: 'asc' } }),
+       db.transaction.findMany({ where: rangeTxnWhere, select: { amount: true, createdAt: true, type: true, invoiceId: true, transactionSubtype: true }, orderBy: { createdAt: 'asc' } }),
+     ])
+ 
+@@ -254,6 +263,11 @@ export async function GET(req: NextRequest) {
+     // includes GST and is net of discounts). Used by Total Revenue card.
+     const rangeNetRevenue = num(inv?.range_net_revenue)
+     const rangeDiscount = num(inv?.range_discount)
++    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (range-level) — cash =
++    // SUM(amountPaid), credit = SUM(amountDue). Backs the new dashboard
++    // cards + the trend bucket fields below.
++    const rangeCashSales = num(inv?.range_cash_sales)
++    const rangeCreditSales = num(inv?.range_credit_sales)
+     const invoiceCount = num(inv?.total_count)
+     const rangeCollection = num(txn?.collection_sum)
+     // §P16-VERIFY-2: Legacy collection = NULL-subtype credit rows (not authoritative cash-in)
+@@ -329,6 +343,8 @@ export async function GET(req: NextRequest) {
+       netRevenue: number; cogs: number; grossProfit: number; operatingExpense: number;
+       netProfit: number; netProfitVal: number; netLossVal: number;
+       cashIn: number; cashOut: number;
++      // §PHASE-B/HIGH-4.2: cash/credit sales per bucket
++      cashSales: number; creditSales: number;
+       // §P16-STEP3.1-FIX-B: Legacy OpEx per bucket (disclosed separately, NOT in operatingExpense)
+       legacyOpEx: number;
+     }> = []
+@@ -392,7 +408,9 @@ export async function GET(req: NextRequest) {
+       // §P16-VERIFY-2 (Option A): Chart collected now ONLY counts authoritative
+       // cash-in subtypes. Explicitly EXCLUDES online_order_cod, credit_sale,
+       // sale_invoice, and legacy NULL-subtype credit rows. Matches card SQL.
+-      const CASH_IN_SUBTYPES = ['manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid'] as const
++      // §PHASE-B/HIGH-4.2: walk_in_cash_sale added — walk-in POS cash now
++      // counts as cash-in (mirrors the card SQL list).
++      const CASH_IN_SUBTYPES = ['manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'] as const
+       const collected = dayTxns
+         .filter((t) => t.type === 'credit' && CASH_IN_SUBTYPES.includes(t.transactionSubtype as any))
+         .reduce((s, t) => s + num(t.amount), 0)
+@@ -403,9 +421,18 @@ export async function GET(req: NextRequest) {
+       const cashOut = dayTxns
+         .filter((t) => t.type === 'debit' && CASH_OUT_SUBTYPES.includes(t.transactionSubtype as any))
+         .reduce((s, t) => s + num(t.amount), 0)
+-      const creditGiven = dayInvoices
+-        .filter((inv) => inv.paymentMode === 'credit')
+-        .reduce((s, inv) => s + num(inv.grandTotal), 0)
++      // §PHASE-B/HIGH-4.2: cash/credit sales split per bucket — cash =
++      // amountPaid at sale time, credit = amountDue (the credit extended).
++      const bucketMix = computeSalesMixAmounts(
++        dayInvoices.map((inv) => ({ amountPaid: num(inv.amountPaid), amountDue: num(inv.amountDue) }))
++      )
++      const cashSales = bucketMix.cashSales
++      const creditSales = bucketMix.creditSales
++      // §PHASE-B/HIGH-4.2 FIX: creditGiven previously used the unreliable
++      // paymentMode === 'credit' label heuristic (paymentMode is a display
++      // label, rarely 'credit'); it now measures ACTUAL credit extended =
++      // SUM(amountDue) — the same number as creditSales.
++      const creditGiven = creditSales
+ 
+       // §P16-STEP3: True accounting profit
+       const grossProfit = netRevenue - cogs
+@@ -431,6 +458,9 @@ export async function GET(req: NextRequest) {
+         netLossVal,
+         cashIn,
+         cashOut,
++        // §PHASE-B/HIGH-4.2: cash/credit sales split per bucket
++        cashSales,
++        creditSales,
+         // §P16-STEP3.1-FIX-B: Legacy OpEx per bucket (disclosed separately in UI)
+         legacyOpEx: bucketLegacyOpEx,
+       })
+@@ -533,6 +563,12 @@ export async function GET(req: NextRequest) {
+       rangeNetRevenue,
+       rangeDiscount,
+       rangeCollection,
++      // §PHASE-B/HIGH-4.2: Cash vs Credit sales split for the selected range —
++      // cashSales = SUM(amountPaid) (cash at sale time), creditSales =
++      // SUM(amountDue) (credit extended). Distinct from rangeCollection
++      // (which counts payments received, including LATER collections).
++      rangeCashSales,
++      rangeCreditSales,
+       // §P16-VERIFY-2: Legacy collection = NULL-subtype credit rows (not authoritative cash-in).
+       // Disclosed separately so the difference is NOT hidden. Card shows rangeCollection (authoritative).
+       legacyCollection,
+diff --git a/src/app/api/invoices/[id]/route.ts b/src/app/api/invoices/[id]/route.ts
+index 71590e8..54d1ac3 100755
+--- a/src/app/api/invoices/[id]/route.ts
++++ b/src/app/api/invoices/[id]/route.ts
+@@ -6,6 +6,7 @@ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
+ import { requireRole } from '@/lib/auth/session'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ import { normalizeStock } from '@/lib/stock-engine'
++import { reverseInvoiceRewardAccrual } from '@/lib/rewards'
+ 
+ // GET /api/invoices/[id]
+ // Security: verifies the invoice belongs to the current business.
+@@ -96,6 +97,17 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id:
+       updateData.amountPaid = paid
+       updateData.amountDue = due
+       updateData.status = due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid'
++      // §PHASE-B/HIGH-1.3: paidAt lifecycle —
++      //   unpaid/partial → paid : stamp NOW (first full payment);
++      //   paid → paid          : KEEP the original stamp (payment edits that
++      //                          stay fully paid must not re-stamp);
++      //   paid → partial/unpaid: CLEAR (the invoice no longer qualifies for
++      //                          payment-speed grading while not fully paid).
++      const prevDue = existing.amountDue.toNumber()
++      updateData.paidAt =
++        due <= 0
++          ? (prevDue <= 0 && existing.paidAt ? existing.paidAt : new Date())
++          : null
+     }
+ 
+     // Non-financial edits (deliveryStatus, notes, …) — plain update.
+@@ -242,6 +254,11 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id:
+ //   - Credit sale (amountDue = grandTotal): full reversal
+ //   - Partial cash (amountDue < grandTotal): only the due portion reversed
+ //   - Full cash (amountDue = 0): no balance change (was never owed)
++//
++// §PHASE-B/HIGH-5.2: the invoice's CustomerRewardEvent (PROFIT_ACCRUAL) is
++// reversed INSIDE the same $transaction (event removed + cycle profit
++// decremented + unlock reverted when safe + outbox row terminal-closed),
++// and a post-commit idempotent sweep closes the void-vs-cron accrual race.
+ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+   // §RBAC: Require OWNER or ADMIN before performing any reversal logic.
+   const roleCheck = await requireRole(['OWNER', 'ADMIN'])
+@@ -373,15 +390,39 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+         })
+       }
+ 
+-      // 4. Mark invoice as void (soft delete — keeps record for audit)
++      // 4. §PHASE-B/HIGH-5.2: reverse the reward accrual ATOMICALLY with the
++      //    void — event removed (deleteMany-first idempotent gate), cycle
++      //    profit decremented, UNLOCKED→ACTIVE reverted when the reward has
++      //    NOT been given and the cycle falls back under threshold, and the
++      //    reward-outbox row terminal-closed so the cron never accrues a
++      //    voided invoice. Errors roll the whole void back — money integrity
++      //    first (we never commit a void while its reward profit remains).
++      const rewardReversal = await reverseInvoiceRewardAccrual(
++        business.id,
++        invoice.id,
++        tx,
++      )
++
++      // 5. Mark invoice as void (soft delete — keeps record for audit)
+       const updated = await tx.invoice.update({
+         where: { id: invoice.id },
+         data: { status: 'void' },
+       })
+ 
+-      return updated
++      return { invoice: updated, rewardReversal }
+     })
+ 
++    // §PHASE-B/HIGH-5.2 RACE-SWEEP: if the outbox cron accrued this invoice
++    // while the void transaction was in flight (committed between our find
++    // and our commit — or exactly at commit), the in-tx reversal missed it.
++    // One idempotent post-commit pass catches that window: if no event
++    // exists it is a no-op (deleteMany-first gate). Fire-and-forget —
++    // non-fatal by design (the sweep itself is safe to retry on the next cron
++    // beat's reconciliation only if an event exists; see reward-reconciliation).
++    reverseInvoiceRewardAccrual(business.id, invoice.id).catch((e) =>
++      console.error('Post-void reward reversal sweep failed (non-fatal):', e)
++    )
++
+     // 5. Trigger grade recalculation (fire-and-forget, outside transaction)
+     if (invoice.partyId) {
+       recalculatePartyGrade(invoice.partyId).catch(() => {})
+@@ -394,10 +435,23 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
+       entityType: ENTITY_TYPES.INVOICE,
+       entityId: invoice.id,
+       description: `Invoice ${invoice.invoiceNumber} voided (₹${invoice.grandTotal})`,
+-      metadata: JSON.stringify({ invoiceNumber: invoice.invoiceNumber, grandTotal: invoice.grandTotal, partyId: invoice.partyId }),
++      metadata: JSON.stringify({
++        invoiceNumber: invoice.invoiceNumber,
++        grandTotal: invoice.grandTotal,
++        partyId: invoice.partyId,
++        // §PHASE-B/HIGH-5.2: reward reversal outcome for the audit trail
++        rewardReversed: voided.rewardReversal?.reversed === true,
++        rewardCycleId: voided.rewardReversal?.cycleId ?? null,
++        rewardOutboxCancelled: voided.rewardReversal?.outboxCancelled === true,
++      }),
+     })
+ 
+-    return NextResponse.json(serializeDecimals({ ok: true, invoice: voided }))
++    return NextResponse.json(serializeDecimals({
++      ok: true,
++      invoice: voided.invoice,
++      // §PHASE-B/HIGH-5.2: reward reversal outcome (for observability/tests)
++      rewardReversal: voided.rewardReversal,
++    }))
+   } catch (e: any) {
+     return apiError(e, "Void failed")
+   }
+diff --git a/src/app/api/parties/[id]/route.ts b/src/app/api/parties/[id]/route.ts
+index b733d4b..237d1d9 100755
+--- a/src/app/api/parties/[id]/route.ts
++++ b/src/app/api/parties/[id]/route.ts
+@@ -79,7 +79,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id:
+     if (body.name !== undefined && (!body.name || typeof body.name !== 'string' || body.name.trim().length === 0)) {
+       return NextResponse.json({ error: 'Party name cannot be empty' }, { status: 400 })
+     }
+-    if (body.creditLimit !== undefined && body.creditLimit !== null) {
++    if (body.creditLimit !== undefined && body.creditLimit !== null && body.creditLimit !== '') {
+       const cl = Number(body.creditLimit)
+       if (isNaN(cl) || cl < 0) return NextResponse.json({ error: 'Credit limit cannot be negative' }, { status: 400 })
+     }
+@@ -94,7 +94,19 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id:
+         name: body.name !== undefined ? body.name.trim() : undefined,
+         phone: body.phone,
+         type: body.type,
+-        creditLimit: body.creditLimit ? Number(body.creditLimit) : null,
++        // §PHASE-B/MEDIUM-1.6: tri-state creditLimit — preserve explicit 0
++        // ("no credit allowed") instead of coercing it to null (unlimited),
++        // and only touch the column when the client actually sent it:
++        //   undefined → leave unchanged (previously EVERY PUT without
++        //               creditLimit silently WIPED it to null)
++        //   null/""  → clear the limit
++        //   0        → explicit zero-credit limit (blocks all credit sales)
++        creditLimit:
++          body.creditLimit === undefined
++            ? undefined
++            : body.creditLimit === null || body.creditLimit === ''
++              ? null
++              : Number(body.creditLimit),
+         address: body.address,
+         gstin: body.gstin,
+         notes: body.notes,
+diff --git a/src/app/api/parties/route.ts b/src/app/api/parties/route.ts
+index 2534118..2166343 100755
+--- a/src/app/api/parties/route.ts
++++ b/src/app/api/parties/route.ts
+@@ -95,7 +95,13 @@ export async function POST(req: NextRequest) {
+         balance: openingBalance,
+         openingBalance,
+         qualityGrade: body.qualityGrade || 'B',
+-        creditLimit: body.creditLimit ? Number(body.creditLimit) : null,
++        // §PHASE-B/MEDIUM-1.6: tri-state creditLimit — 0 means "no credit
++        // allowed" and must NOT be coerced to null (= unlimited). Only map
++        // null/undefined/"" to null (limit cleared).
++        creditLimit:
++          body.creditLimit === undefined || body.creditLimit === null || body.creditLimit === ''
++            ? null
++            : Number(body.creditLimit),
+         address: body.address || null,
+         gstin: body.gstin || null,
+         notes: body.notes || null,
+diff --git a/src/app/api/products/[id]/restock/route.ts b/src/app/api/products/[id]/restock/route.ts
+index fda87cc..2379233 100755
+--- a/src/app/api/products/[id]/restock/route.ts
++++ b/src/app/api/products/[id]/restock/route.ts
+@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
+ import { apiError } from '@/lib/api-error'
+ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
+ import { requireRole } from '@/lib/auth/session'
++import { computeWeightedAveragePrice, effectiveBulkUnits } from '@/lib/stock-engine'
+ 
+ // POST /api/products/[id]/restock — quick stock increment
+ // Security: verifies the product belongs to the current business.
+@@ -21,6 +22,17 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
+     if (!addQty || addQty <= 0) {
+       return NextResponse.json({ error: 'Invalid quantity' }, { status: 400 })
+     }
++    // §PHASE-B/HIGH-3.2: OPTIONAL per-unit purchase price for the incoming
++    // goods. When provided (> 0), the product's purchasePrice becomes the
++    // moving WEIGHTED AVERAGE of what is on hand vs what is arriving — so
++    // P&L / COGS keep tracking the real blended cost. Omitted → stock-only
++    // increment, price untouched (backward compatible).
++    const rawPrice = body.purchasePrice
++    const incomingPrice: number | null =
++      rawPrice === undefined || rawPrice === null || rawPrice === '' ? null : Number(rawPrice)
++    if (incomingPrice !== null && (!Number.isFinite(incomingPrice) || incomingPrice < 0)) {
++      return NextResponse.json({ error: 'Invalid purchasePrice: must be a non-negative number' }, { status: 400 })
++    }
+ 
+     // Multi-tenant isolation: get current business, verify ownership
+     const business = await getCurrentBusiness()
+@@ -35,9 +47,26 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
+       return NextResponse.json({ error: 'Product not found in your business' }, { status: 404 })
+     }
+ 
++    // §PHASE-B/HIGH-3.2: blend the price only when the caller sent one.
++    // Valuation weight = effectiveBulkUnits (loose pool included).
++    let newPurchasePrice: number | undefined
++    if (incomingPrice !== null && incomingPrice > 0) {
++      newPurchasePrice = computeWeightedAveragePrice({
++        currentQty: effectiveBulkUnits(existing as any),
++        currentPrice: existing.purchasePrice.toNumber(),
++        incomingQty: addQty,
++        incomingPrice,
++      })
++    }
++
+     const updated = await db.product.update({
+       where: { id },
+-      data: { stock: { increment: addQty } },
++      data: {
++        stock: { increment: addQty },
++        ...(newPurchasePrice !== undefined && newPurchasePrice !== existing.purchasePrice.toNumber()
++          ? { purchasePrice: newPurchasePrice }
++          : {}),
++      },
+     })
+ 
+     // §AUDIT-LOG: Log the restock action
+@@ -46,8 +75,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
+       action: AUDIT_ACTIONS.RESTOCK,
+       entityType: ENTITY_TYPES.PRODUCT,
+       entityId: id,
+-      description: `Restocked ${existing.name}: +${addQty} ${existing.unit} (was ${existing.stock}, now ${updated.stock})`,
+-      metadata: JSON.stringify({ productId: id, productName: existing.name, addedQty: addQty, oldStock: existing.stock, newStock: updated.stock }),
++      description: `Restocked ${existing.name}: +${addQty} ${existing.unit} (was ${existing.stock}, now ${updated.stock})${newPurchasePrice !== undefined ? `; purchasePrice → ₹${newPurchasePrice} (weighted avg)` : ''}`,
++      metadata: JSON.stringify({ productId: id, productName: existing.name, addedQty: addQty, oldStock: existing.stock, newStock: updated.stock, incomingPrice, newPurchasePrice: newPurchasePrice ?? null }),
+     })
+ 
+     // §STOCK-MOVEMENT: Record the stock movement for audit trail
+diff --git a/src/app/api/purchase-orders/[id]/receive/route.ts b/src/app/api/purchase-orders/[id]/receive/route.ts
+index 89ea96d..ae79444 100755
+--- a/src/app/api/purchase-orders/[id]/receive/route.ts
++++ b/src/app/api/purchase-orders/[id]/receive/route.ts
+@@ -1,6 +1,7 @@
+ import { NextRequest, NextResponse } from 'next/server'
+ import { db, getCurrentBusiness } from '@/lib/db'
+ import { apiError } from '@/lib/api-error'
++import { computeWeightedAveragePrice, effectiveBulkUnits } from '@/lib/stock-engine'
+ 
+ // /api/purchase-orders/[id]/receive — mark PO as received and restock items.
+ // Security: verifies the PO belongs to the current business.
+@@ -52,8 +53,30 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
+             where: { id: it.matchedProductId, businessId: business.id },
+           })
+           if (product) {
+-            await tx.product.update({ where: { id: it.matchedProductId }, data: { stock: { increment: it.quantity } } })
+-            restocked.push({ productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId })
++            // §PHASE-B/HIGH-3.2: moving WEIGHTED-AVERAGE purchase price.
++            // New-price stock no longer leaves the product's cost basis
++            // stale — Reports P&L + invoice COGS snapshots stay accurate.
++            // Valuation weight counts the loose pool too (cut-open bags are
++            // not free): effectiveBulkUnits = bulk + loose/conversionFactor.
++            const unitsBefore = effectiveBulkUnits(product as any)
++            const newAvgPrice = computeWeightedAveragePrice({
++              currentQty: unitsBefore,
++              currentPrice: product.purchasePrice.toNumber(),
++              incomingQty: it.quantity,
++              incomingPrice: it.unitPrice.toNumber(),
++            })
++            const priceChanged = newAvgPrice !== product.purchasePrice.toNumber()
++            await tx.product.update({
++              where: { id: it.matchedProductId },
++              data: {
++                stock: { increment: it.quantity },
++                ...(priceChanged ? { purchasePrice: newAvgPrice } : {}),
++              },
++            })
++            restocked.push({
++              productName: it.productName, quantity: it.quantity, action: 'restocked', productId: it.matchedProductId,
++              ...(priceChanged ? { newPurchasePrice: newAvgPrice } : {}),
++            })
+           }
+         } else {
+           const p = await tx.product.create({ data: { businessId: business.id, name: it.productName, category: it.category, purchasePrice: it.unitPrice, salePrice: it.unitPrice, stock: it.quantity, supplierId: po.supplierId } })
+diff --git a/src/app/api/reports/route.ts b/src/app/api/reports/route.ts
+index 41162a8..c12b8d8 100755
+--- a/src/app/api/reports/route.ts
++++ b/src/app/api/reports/route.ts
+@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
+ import { apiError } from '@/lib/api-error'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ import { computeRangeBounds, type DashboardRange } from '@/lib/date-ranges'
++import { computeSalesMixAmounts } from '@/lib/sales-mix'
+ 
+ // §VERCEL-LIMIT: Allow up to 30s for report aggregation across many invoices/items
+ export const maxDuration = 30
+@@ -136,6 +137,9 @@ export async function GET(req: NextRequest) {
+     // 3. §DB-AGGREGATE: Sales invoice totals (revenue, discount, gst) —
+     // pushes SUM to SQL instead of loading all invoices into memory.
+     // Only non-voided sales/retail invoices contribute to revenue.
++    // §PHASE-B/HIGH-4.2: amountPaid + amountDue sums feed the Cash vs
++    // Credit sales split (same formula as computeSalesMixAmounts — kept
++    // in SQL here for performance; the pure helper is the contract).
+     db.invoice.aggregate({
+       where: {
+         businessId: business.id,
+@@ -147,7 +151,10 @@ export async function GET(req: NextRequest) {
+         subtotal: true,
+         discountAmount: true,
+         gstAmount: true,
++        amountPaid: true,
++        amountDue: true,
+       },
++      _count: true,
+     }),
+ 
+     // 4. §COGS-ITEMS: Invoice items for COGS calculation — only fetches
+@@ -288,6 +295,20 @@ export async function GET(req: NextRequest) {
+   const totalGst = salesAgg._sum.gstAmount?.toNumber() ?? 0
+   const totalDiscount = salesAgg._sum.discountAmount?.toNumber() ?? 0
+ 
++  // §PHASE-B/HIGH-4.2: CASH vs CREDIT sales mix — cash = what was paid at
++  // sale time (SUM amountPaid), credit = the credit extended (SUM amountDue).
++  // Cross-checked against the pure contract helper so SQL and semantics can
++  // never drift apart.
++  const salesMixCount = salesAgg._count ?? 0
++  const salesMixFromAgg = computeSalesMixAmounts([
++    { amountPaid: salesAgg._sum.amountPaid?.toNumber() ?? 0, amountDue: salesAgg._sum.amountDue?.toNumber() ?? 0 },
++  ])
++  const salesMix = {
++    cashSales: salesMixFromAgg.cashSales,
++    creditSales: salesMixFromAgg.creditSales,
++    invoiceCount: salesMixCount,
++  }
++
+   // §NET-REVENUE: Total Sales (subtotal) − Discounts Given.
+   const netRevenue = totalRevenue - totalDiscount
+ 
+@@ -409,6 +430,9 @@ export async function GET(req: NextRequest) {
+       expense: totalExpense,
+       netProfit,
+       gst: totalGst,
++      // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (Vyapar-style) — the
++      // P&L view renders these as distinct rows under Total Sales.
++      salesMix,
+       // §P16-STEP2: COGS accuracy disclosure — how many items used authoritative
+       // snapshot vs LEGACY FALLBACK (current product price). Frontend can show
+       // a warning if legacyCogsCount > 0 (historical COGS is approximate).
+diff --git a/src/app/api/transactions/route.ts b/src/app/api/transactions/route.ts
+index 06f72a1..afdc872 100755
+--- a/src/app/api/transactions/route.ts
++++ b/src/app/api/transactions/route.ts
+@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
+ import { db, getCurrentBusiness } from '@/lib/db'
+ import { recalculatePartyGrade } from '@/lib/grade-calculator'
+ import { generateToken, generateInvoiceNumber } from '@/lib/utils'
++import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
+ import { apiError } from '@/lib/api-error'
+ import { serializeDecimals } from '@/lib/decimal-serializer'
+ 
+@@ -114,10 +115,30 @@ export async function POST(req: NextRequest) {
+       // customer_collection (existing receivable) from customer_advance (no receivable).
+       const party = await db.party.findFirst({
+         where: { id: partyId, businessId: business.id },
+-        select: { id: true, type: true, balance: true },
++        select: { id: true, type: true, balance: true, name: true, creditLimit: true },
+       })
+       if (party) {
+         partyExists = true
++        // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT for khata entries — a
++        // DEBIT is the khata operation that RAISES what the party owes us
++        // (udhaar / goods given), so it is guarded like a credit sale. A debit
++        // that merely settles a supplier payable (balance stays ≤ 0) passes
++        // naturally via the formula. creditLimit == null → no limit;
++        // creditLimit == 0 → any new exposure blocked. body.overrideCreditLimit
++        // === true lets the merchant force the entry (Vyapar-style override).
++        if (body.type === 'debit') {
++          const debitCheck = checkCreditLimitExposure({
++            currentBalance: party.balance.toNumber(),
++            additionalExposure: amount,
++            creditLimit: party.creditLimit?.toNumber() ?? null,
++          })
++          if (debitCheck.blocked && body.overrideCreditLimit !== true) {
++            return NextResponse.json(
++              { error: creditLimitErrorMessage({ partyName: party.name, operation: 'this debit entry' }, debitCheck, amount) },
++              { status: 400 }
++            )
++          }
++        }
+         // §P16-STEP2: Classify subtype based on party type + balance + transaction type.
+         const partyType = party.type // 'customer' | 'supplier' | 'both'
+         const balanceBefore = party.balance.toNumber() // +ve = receivable, -ve = payable
+diff --git a/src/components/views/dashboard-view.tsx b/src/components/views/dashboard-view.tsx
+index a4758fa..2a950a6 100755
+--- a/src/components/views/dashboard-view.tsx
++++ b/src/components/views/dashboard-view.tsx
+@@ -7,7 +7,7 @@ import type { DashboardStats, Party, Product } from '@/lib/types'
+ import { formatCurrency, formatDate, formatChartAxisValue, GRADE_META, timeAgo } from '@/lib/utils'
+ import {
+   TrendingUp, TrendingDown, Wallet, Heart, AlertTriangle, Package,
+-  ArrowUpRight, ArrowDownRight, ArrowLeftRight, Users, Receipt, ChevronRight,
++  ArrowUpRight, ArrowDownRight, ArrowLeftRight, Users, Receipt, ChevronRight, Clock,
+   BarChart3, LineChart, X, Loader2, Calendar,
+   MapPin, Phone, Building2, ShieldCheck, Store, Settings, Camera,
+   FileText, Boxes, LayoutGrid, Check, UserPlus, Truck, Zap,
+@@ -105,6 +105,11 @@ interface ExtendedDashboardStats extends DashboardStats {
+   // rangeGrossProfit CAN BE NEGATIVE (Net Revenue − COGS).
+   rangeGrossProfit?: number
+   rangeNetProfit?: number
++  // §PHASE-B/HIGH-4.2: Cash vs Credit sales split for the selected range —
++  // cashSales = SUM(amountPaid) (cash at sale time, walk-in included),
++  // creditSales = SUM(amountDue) (udhaar extended → receivable).
++  rangeCashSales?: number
++  rangeCreditSales?: number
+   // §HEALTH-BREAKDOWN (Phase 5 D4 fix): Decomposed health score components
+   // from the dashboard API. Used by Reports P&L view's Health Breakdown
+   // section so the user can see WHAT contributes to the score.
+@@ -637,6 +642,17 @@ export function DashboardView() {
+     { id: 'totalSales', label: 'Total Sales (incl. GST)', icon: Wallet, tint: 'bg-amber-500', bg: 'bg-amber-50 dark:bg-amber-950/30', text: 'text-emerald-700 dark:text-emerald-300', description: 'Sales for selected period (incl. GST) — SUM(grandTotal)', recommended: true, isTimeMetric: true, defaultRange: '1d',
+       valueExtractor: (d) => d?.rangeSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
+       onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },
++    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split — two dedicated cards.
++    // cashSales = SUM(amountPaid) — money realized AT sale time;
++    // creditSales = SUM(amountDue) — udhaar extended (lands in receivable).
++    // Opt-in cards (not default) so existing layouts stay unchanged; enable
++    // from the card-customization sheet.
++    { id: 'cashSales', label: 'Cash Sales', icon: Wallet, tint: 'bg-teal-500', bg: 'bg-teal-50 dark:bg-teal-950/30', text: 'text-teal-700 dark:text-teal-300', description: 'Sales paid at sale time (SUM amountPaid) — walk-in cash included', isTimeMetric: true, defaultRange: '1d',
++      valueExtractor: (d) => d?.rangeCashSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
++      onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },
++    { id: 'creditSales', label: 'Credit Sales (udhaar)', icon: Clock, tint: 'bg-amber-500', bg: 'bg-amber-50 dark:bg-amber-950/30', text: 'text-amber-700 dark:text-amber-300', description: 'Credit extended at sale time (SUM amountDue) — becomes receivable', isTimeMetric: true, defaultRange: '1d',
++      valueExtractor: (d) => d?.rangeCreditSales ?? 0, formatValue: (v, c) => formatCurrency(v, c),
++      onClick: (ctx) => { saveScrollPos('dashboard'); setKhataFilter('receivable'); setActiveView('khata') } },
+     { id: 'totalCollection', label: 'Total Collection', icon: ArrowDownRight, tint: 'bg-teal-500', bg: 'bg-teal-50 dark:bg-teal-950/30', text: 'text-emerald-700 dark:text-emerald-300', description: 'Collections for selected period', recommended: true, isTimeMetric: true, defaultRange: '1d',
+       valueExtractor: (d) => d?.rangeCollection ?? 0, formatValue: (v, c) => formatCurrency(v, c),
+       onClick: (ctx) => { saveScrollPos('dashboard'); setHistoryRangeContext(ctx); setActiveView('history') } },
+diff --git a/src/components/views/inventory/product-profile.tsx b/src/components/views/inventory/product-profile.tsx
+index e1cb996..da29a39 100755
+--- a/src/components/views/inventory/product-profile.tsx
++++ b/src/components/views/inventory/product-profile.tsx
+@@ -39,6 +39,9 @@ export function ProductProfile({ productId }: { productId: string }) {
+   const [showDelete, setShowDelete] = useState(false)
+   const [showRestock, setShowRestock] = useState(false)
+   const [restockQty, setRestockQty] = useState('')
++  // §PHASE-B/HIGH-3.2: optional per-unit purchase price for the incoming
++  // goods — when set, the backend blends it into a moving weighted average.
++  const [restockPrice, setRestockPrice] = useState('')
+   const [showCompare, setShowCompare] = useState(false)
+   const [show3DStudio, setShow3DStudio] = useState(false)
+ 
+@@ -83,15 +86,31 @@ export function ProductProfile({ productId }: { productId: string }) {
+       toast.error('Enter a valid quantity')
+       return
+     }
++    // §PHASE-B/HIGH-3.2: send the price only when the merchant typed one —
++    // empty input keeps the old behaviour (stock-only increment).
++    const priceNum = restockPrice === '' ? null : Number(restockPrice)
++    if (priceNum !== null && (!Number.isFinite(priceNum) || priceNum < 0)) {
++      toast.error('Enter a valid purchase price')
++      return
++    }
+     try {
+       const res = await fetch(`/api/products/${productId}/restock`, {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+-        body: JSON.stringify({ quantity: qty }),
++        body: JSON.stringify({ quantity: qty, ...(priceNum !== null ? { purchasePrice: priceNum } : {}) }),
+       })
+-      if (!res.ok) throw new Error('Restock failed')
++      if (!res.ok) {
++        const err = await res.json().catch(() => null)
++        throw new Error(err?.error || 'Restock failed')
++      }
++      const result = await res.json()
+       toast.success(`Added ${qty} ${product.unit} to stock`)
++      // §PHASE-B/HIGH-3.2: surface the blended price when it changed.
++      if (result?.product?.purchasePrice !== undefined && result.product.purchasePrice !== product.purchasePrice) {
++        toast.info(`Purchase price updated to ${formatCurrency(result.product.purchasePrice, currency)} (weighted average)`)
++      }
+       setRestockQty('')
++      setRestockPrice('')
+       setShowRestock(false)
+       refetch()
+       triggerRefresh()
+@@ -322,6 +341,22 @@ export function ProductProfile({ productId }: { productId: string }) {
+                 ))}
+               </div>
+             </div>
++            {/* §PHASE-B/HIGH-3.2: optional purchase price for the incoming
++                goods — blended into a moving weighted average on the server. */}
++            <div className="space-y-1.5">
++              <Label className="text-xs">
++                Purchase price / {product.unit}
++                <span className="text-muted-foreground font-normal"> (optional — updates as weighted average)</span>
++              </Label>
++              <Input
++                value={restockPrice}
++                onChange={(e) => setRestockPrice(e.target.value)}
++                className="h-11 tabular"
++                inputMode="decimal"
++                placeholder={`current ${formatCurrency(product.purchasePrice, currency)}`}
++                aria-label="Purchase price per unit for the incoming stock"
++              />
++            </div>
+             {restockQty && Number(restockQty) > 0 && (
+               <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 text-sm text-center">
+                 <span className="text-muted-foreground">New stock will be: </span>
+diff --git a/src/components/views/khata/party-form.tsx b/src/components/views/khata/party-form.tsx
+index 6b3e016..16c89a2 100755
+--- a/src/components/views/khata/party-form.tsx
++++ b/src/components/views/khata/party-form.tsx
+@@ -61,7 +61,10 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType
+       setGrade(existing.qualityGrade as QualityGrade)
+       setOpeningBalance(String(Math.abs(existing.openingBalance)))
+       setBalanceType(existing.openingBalance >= 0 ? 'receivable' : 'payable')
+-      setCreditLimit(existing.creditLimit ? String(existing.creditLimit) : '')
++      // §PHASE-B/MEDIUM-1.6: `String(0)` must survive round-trip — the old
++      // `existing.creditLimit ? ... : ''` rendered 0 as empty, so saving
++      // re-sent null and silently converted "no credit allowed" to unlimited.
++      setCreditLimit(existing.creditLimit != null ? String(existing.creditLimit) : '')
+       setAddress(existing.address || '')
+       setGstin(existing.gstin || '')
+       setNotes(existing.notes || '')
+@@ -91,7 +94,9 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType
+         qualityGrade: grade,
+         openingBalance: signedBalance,
+         balance: signedBalance,
+-        creditLimit: creditLimit ? Number(creditLimit) : null,
++        // §PHASE-B/MEDIUM-1.6: send 0 when the merchant typed 0 (explicit
++        // zero-credit limit); only empty input means "no limit" (null).
++        creditLimit: creditLimit === '' ? null : Number(creditLimit),
+         address: address.trim(),
+         gstin: gstin.trim(),
+         notes: notes.trim(),
+diff --git a/src/components/views/reports-view.tsx b/src/components/views/reports-view.tsx
+index e0fc680..670b254 100755
+--- a/src/components/views/reports-view.tsx
++++ b/src/components/views/reports-view.tsx
+@@ -9,7 +9,7 @@ import { toNumber } from '@/lib/numeric'
+ import { motion } from 'framer-motion'
+ import {
+   FileText, FileSpreadsheet, Printer, TrendingUp, TrendingDown,
+-  IndianRupee, Users, Package, BarChart3, AlertCircle, Receipt,
++  IndianRupee, Users, Package, BarChart3, AlertCircle, Receipt, Wallet, Clock,
+   Megaphone, Medal, ShoppingCart, Gift, Bell, Ban, ChevronDown, ChevronUp,
+   X, Heart, Star,
+ } from 'lucide-react'
+@@ -44,6 +44,10 @@ interface ReportData {
+     authoritativeIndirectExpenses?: number
+     legacyIndirectExpenses?: number
+     cogsAccuracy?: { snapshotItems: number; legacyFallbackItems: number; isApproximate: boolean }
++    // §PHASE-B/HIGH-4.2: Cash vs Credit sales split (Vyapar-style) —
++    // cashSales = paid at sale time (SUM amountPaid), creditSales = credit
++    // extended (SUM amountDue), invoiceCount = gradeable sales invoices.
++    salesMix?: { cashSales: number; creditSales: number; invoiceCount: number }
+   }
+   gst: { totalGst: number; breakdown: Array<{ rate: number; taxable: number; gst: number }> }
+   partyLedger: Array<{ id: string; name: string; type: string; grade: string; balance: number; phone?: string | null; purchaseVolume?: number }>
+@@ -611,6 +615,29 @@ export function ReportsView() {
+                     = Net Profit
+                     Numbers add up/subtract visibly so shopkeepers trust the math. */}
+                 <Row icon={TrendingUp} label="Total Sales (Gross)" value={formatCurrency(data.profitLoss.revenue, currency)} color="text-emerald-600" />
++                {/* §PHASE-B/HIGH-4.2: Cash vs Credit sales split — the SAME
++                    revenue, separated by HOW it was realized. Cash = paid at
++                    sale time; Credit = udhaar extended (becomes receivable). */}
++                {data.profitLoss.salesMix && (
++                  <div className="pl-6 space-y-1">
++                    <div className="flex items-center justify-between text-xs">
++                      <span className="flex items-center gap-1.5 text-muted-foreground">
++                        <Wallet className="w-3 h-3 text-teal-600" aria-hidden /> Cash Sales
++                      </span>
++                      <span className="tabular font-semibold text-teal-700 dark:text-teal-300">
++                        {formatCurrency(data.profitLoss.salesMix.cashSales, currency)}
++                      </span>
++                    </div>
++                    <div className="flex items-center justify-between text-xs">
++                      <span className="flex items-center gap-1.5 text-muted-foreground">
++                        <Clock className="w-3 h-3 text-amber-600" aria-hidden /> Credit Sales (udhaar)
++                      </span>
++                      <span className="tabular font-semibold text-amber-700 dark:text-amber-300">
++                        {formatCurrency(data.profitLoss.salesMix.creditSales, currency)}
++                      </span>
++                    </div>
++                  </div>
++                )}
+                 <Row icon={IndianRupee} label="Less: Discounts Given" value={`− ${formatCurrency(data.profitLoss.discount, currency)}`} color="text-purple-600" />
+                 <div className="pt-2 border-t border-dashed border-border">
+                   <Row icon={TrendingUp} label="Net Revenue" value={formatCurrency(data.profitLoss.netRevenue, currency)} color="text-emerald-600" bold />
+diff --git a/src/lib/credit-limit.ts b/src/lib/credit-limit.ts
+new file mode 100644
+index 0000000..b88ba10
+--- /dev/null
++++ b/src/lib/credit-limit.ts
+@@ -0,0 +1,104 @@
++// BizLedger — §PHASE-B/HIGH-1.2: Credit Limit Enforcement (Vyapar/Khata standard)
++//
++// Single source of truth for the credit-limit guard shared by:
++//   - src/lib/invoice-service.ts        (credit SALE invoices — party.balance + net credit)
++//   - src/app/api/transactions/route.ts (khata DEBIT entries — party.balance + amount)
++//   - src/app/api/customer-orders/[id]/status/route.ts (online COD orders)
++//
++// §CONVENTION (matches Phase A signed-balance convention):
++//   +ve party balance = party owes US (receivable / credit extended)
++//   −ve party balance  = WE owe the party (payable)
++//   creditLimit        = maximum receivable exposure we allow on the party.
++//
++// §CREDIT-LIMIT SEMANTICS (Vyapar/Khata behaviour):
++//   creditLimit == null → NO limit configured → enforcement never blocks.
++//   creditLimit == 0    → explicit "no credit allowed" — ANY credit extension
++//                         is blocked (MEDIUM-1.6 made 0 indistinguishable from
++//                         null by coercing 0 → null on PUT/POST; that silently
++//                         turned "no credit" into "unlimited credit").
++//   creditLimit > 0     → blocked when resulting exposure would exceed it.
++//
++// §NET-EXPOSURE (Phase-A-aware): an invoice that over-pays (amountPaid >
++// grandTotal) EXTENDS NO credit — the excess is an advance we owe back, so the
++// additional exposure is `amountDue − overpayment`, floored at 0. Callers that
++// only add exposure (khata debit) pass the plain amount.
++//
++// §FLOAT-SAFETY: money is 2-decimal; compare rounded values so 0.005 float
++// noise never produces a spurious block/pass on the boundary.
++
++export interface CreditLimitCheckInput {
++  /** Party's CURRENT balance (+ve = they owe us). */
++  currentBalance: number
++  /** How much MORE receivable exposure this operation would add (≥ 0 to matter). */
++  additionalExposure: number
++  /** Configured credit limit. null/undefined = no limit (never blocks). */
++  creditLimit: number | null | undefined
++}
++
++export interface CreditLimitCheckResult {
++  /** true when a limit is configured AND this operation adds exposure. */
++  applies: boolean
++  /** true when the operation must be REJECTED (limit would be exceeded). */
++  blocked: boolean
++  /** creditLimit when it applies, else null. */
++  creditLimit: number | null
++  /** currentBalance + additionalExposure (rounded, 2dp). */
++  resultingExposure: number
++}
++
++function round2(v: number): number {
++  return Math.round(v * 100) / 100
++}
++
++/**
++ * Pure credit-limit guard — no DB access, fully unit-testable.
++ *
++ * Rules:
++ *   1. creditLimit == null/undefined → never blocked (no limit configured).
++ *   2. additionalExposure <= 0 → never blocked (nothing new is owed; paying
++ *      down a balance or a fully-cash sale never trips the limit).
++ *   3. Otherwise blocked ⇔ round2(currentBalance + additionalExposure) >
++ *      round2(creditLimit). A negative current balance (payable) naturally
++ *      grants headroom — e.g. supplier at −10,000 paying 8,000 (limit 5,000)
++ *      lands at −2,000 → allowed.
++ */
++export function checkCreditLimitExposure(input: CreditLimitCheckInput): CreditLimitCheckResult {
++  const limit = input.creditLimit == null ? null : round2(Number(input.creditLimit))
++  const exposure = round2(input.additionalExposure)
++  const resulting = round2(input.currentBalance + exposure)
++
++  if (limit == null || !Number.isFinite(limit)) {
++    return { applies: false, blocked: false, creditLimit: null, resultingExposure: resulting }
++  }
++  if (exposure <= 0) {
++    return { applies: true, blocked: false, creditLimit: limit, resultingExposure: resulting }
++  }
++  return {
++    applies: true,
++    blocked: resulting > limit,
++    creditLimit: limit,
++    resultingExposure: resulting,
++  }
++}
++
++/** Format a rupee amount for the rejection message (no ₹ symbol — callers add it). */
++export function formatCreditAmount(v: number): string {
++  return v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
++}
++
++/**
++ * Build the human-readable rejection message (shared wording across routes).
++ * `context` names what was blocked, e.g. `"Rahim's credit sale"` / `khata debit`.
++ */
++export function creditLimitErrorMessage(
++  ctx: { partyName: string; operation: string },
++  check: CreditLimitCheckResult,
++  additionalExposure: number,
++): string {
++  return (
++    `Credit limit exceeded for ${ctx.partyName} — ${ctx.operation} would raise their balance to ` +
++    `₹${formatCreditAmount(check.resultingExposure)}, above the ₹${formatCreditAmount(check.creditLimit ?? 0)} limit ` +
++    `(adding ₹${formatCreditAmount(additionalExposure)}). Reduce the due amount, take a payment first, ` +
++    `or raise the credit limit on the party profile.`
++  )
++}
+diff --git a/src/lib/grade-calculator.ts b/src/lib/grade-calculator.ts
+index 8ecd2f1..1f57739 100755
+--- a/src/lib/grade-calculator.ts
++++ b/src/lib/grade-calculator.ts
+@@ -9,6 +9,65 @@
+ import { db } from '@/lib/db'
+ import type { QualityGrade } from '@/lib/types'
+ 
++// §PHASE-B/HIGH-1.3 (MEDIUM-1.4/1.5): shared invoice-filter + payment-speed
++// helpers. Exported PURE so the grading semantics are unit-testable without
++// a DB — recalculatePartyGrade (DB) delegates to these (single source of
++// truth for what a "gradeable sale" is and how days-to-pay is measured).
++
++/** Minimal invoice shape the grade math needs (works with Prisma rows too). */
++export interface GradeInvoiceLite {
++  status: string
++  type: string
++  createdAt: Date | string
++  updatedAt?: Date | string
++  paidAt?: Date | string | null
++}
++
++/**
++ * §MEDIUM-1.4/1.5: what counts toward a customer's quality grade.
++ *   - status !== 'void'    → voided invoices are fully contra-reversed; they
++ *                            must not inflate lifetime volume / discounts.
++ *   - type ∉ purchase/challan → purchases are SUPPLIER flows (paying a
++ *                            supplier fast says nothing about the customer's
++ *                            payment behaviour); challan is a delivery note
++ *                            with no revenue recognition.
++ * Sales ('sales') and retail ('retail') invoices only.
++ */
++export function filterGradeableSaleInvoices<T extends { status: string; type: string }>(
++  invoices: T[],
++): T[] {
++  return invoices.filter(
++    (i) => i.status !== 'void' && i.type !== 'purchase' && i.type !== 'challan'
++  )
++}
++
++/**
++ * §PHASE-B/HIGH-1.3: average days between invoice creation and FULL payment,
++ * measured with the authoritative Invoice.paidAt stamp.
++ *
++ *   - Only status === 'paid' invoices contribute (unpaid/partial have no
++ *     payment date — they are measured by the outstanding-ratio signal).
++ *   - paidAt present  → exact days (createdAt → paidAt).
++ *   - paidAt NULL (legacy rows created before the column) → ONE-TIME
++ *     approximation using updatedAt (last row modification) instead of the
++ *     OLD Date.now() proxy, which inflated the average on EVERY recalc and
++ *     made payment speed drift worse the longer the shop ran.
++ *   - Returns null when no paid invoices exist ("no data" — graded as the
++ *     neutral mid-score by scoreToGrade).
++ */
++export function computeAvgPaymentDays(invoices: GradeInvoiceLite[]): number | null {
++  const paidInvoices = invoices.filter((i) => i.status === 'paid')
++  if (paidInvoices.length === 0) return null
++  const totalDays = paidInvoices.reduce((s, inv) => {
++    const created = new Date(inv.createdAt).getTime()
++    const paidAtMs = inv.paidAt != null ? new Date(inv.paidAt).getTime() : null
++    const updatedAtMs = inv.updatedAt != null ? new Date(inv.updatedAt).getTime() : null
++    const paidMs = paidAtMs ?? updatedAtMs ?? created
++    return s + Math.max(0, (paidMs - created) / 86400000)
++  }, 0)
++  return totalDays / paidInvoices.length
++}
++
+ interface GradeInput {
+   avgPaymentDays: number | null
+   outstandingRatio: number // 0..1
+@@ -98,7 +157,7 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
+   const party = await db.party.findUnique({
+     where: { id: partyId },
+     include: {
+-      invoices: { select: { createdAt: true, amountPaid: true, grandTotal: true, status: true, discountAmount: true, subtotal: true, paymentMode: true } },
++      invoices: { select: { createdAt: true, updatedAt: true, paidAt: true, type: true, amountPaid: true, grandTotal: true, status: true, discountAmount: true, subtotal: true } },
+       transactions: { select: { id: true, amount: true, type: true, createdAt: true } },
+     },
+   })
+@@ -118,24 +177,26 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
+ 
+   const txCount = party.transactions.length
+ 
+-  // Payment speed: average days between invoice creation and full payment (only paid invoices)
+-  const paidInvoices = party.invoices.filter((i) => i.status === 'paid' && i.amountPaid >= i.grandTotal)
+-  const avgPaymentDays = paidInvoices.length > 0
+-    ? paidInvoices.reduce((s, inv) => {
+-        const created = new Date(inv.createdAt).getTime()
+-        // Use updatedAt as proxy for payment date if not available; otherwise treat as paid today
+-        const paid = Date.now()
+-        return s + Math.max(0, (paid - created) / 86400000)
+-      }, 0) / paidInvoices.length
+-    : null
+-
+-  // Outstanding ratio: |balance| / lifetime total volume
+-  const lifetimeTotal = party.invoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.abs(party.openingBalance.toNumber())
++  // §MEDIUM-1.4/1.5 + HIGH-1.3: grading considers only REAL, non-void SALE
++  // invoices (sales/retail) — void (contra-reversed), purchase (supplier
++  // flow) and challan (delivery note) rows are excluded from payment speed,
++  // lifetime volume AND discount behaviour.
++  const saleInvoices = filterGradeableSaleInvoices(party.invoices)
++
++  // §PHASE-B/HIGH-1.3: payment speed now measures createdAt → paidAt (the
++  // authoritative full-payment stamp). Legacy rows without paidAt fall back
++  // to updatedAt — see computeAvgPaymentDays for why that replaced the old
++  // Date.now() proxy.
++  const avgPaymentDays = computeAvgPaymentDays(saleInvoices)
++
++  // Outstanding ratio: |balance| / lifetime SALES volume (excludes void,
++  // purchase, challan invoices — they never were customer sales)
++  const lifetimeTotal = saleInvoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.abs(party.openingBalance.toNumber())
+   const outstandingRatio = lifetimeTotal > 0 ? Math.abs(party.balance.toNumber()) / lifetimeTotal : 0
+ 
+-  // Avg discount % across invoices
+-  const avgDiscountPct = party.invoices.length > 0
+-    ? (party.invoices.reduce((s, i) => s + (i.subtotal.toNumber() > 0 ? (i.discountAmount.toNumber() / i.subtotal.toNumber()) * 100 : 0), 0) / party.invoices.length)
++  // Avg discount % across gradeable sale invoices only
++  const avgDiscountPct = saleInvoices.length > 0
++    ? (saleInvoices.reduce((s, i) => s + (i.subtotal.toNumber() > 0 ? (i.discountAmount.toNumber() / i.subtotal.toNumber()) * 100 : 0), 0) / saleInvoices.length)
+     : party.avgDiscountPct
+ 
+   const result = scoreToGrade(avgPaymentDays, outstandingRatio, avgDiscountPct, txCount)
+diff --git a/src/lib/invoice-service.ts b/src/lib/invoice-service.ts
+index f07a9ac..76270d8 100755
+--- a/src/lib/invoice-service.ts
++++ b/src/lib/invoice-service.ts
+@@ -4,6 +4,8 @@ import { generateToken, generateInvoiceNumber } from '@/lib/utils'
+ import { recalculatePartyGrade } from '@/lib/grade-calculator'
+ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
+ import { hasEnoughLooseStock, getTotalInSubUnits, processLooseSale, type ProductStock } from '@/lib/stock-engine'
++import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
++import { shouldRecordWalkInCashSale, WALK_IN_CASH_SALE_SUBTYPE } from '@/lib/sales-mix'
+ 
+ // §P16-STEP3.8.1: Per-business async mutex for serializing invoice creation.
+ //
+@@ -386,6 +388,29 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+     if (!party) {
+       throw new InvoiceValidationError('Party not found or does not belong to your business')
+     }
++    // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT (fast path — re-verified
++    // inside the $transaction below for race safety). Only SALES extend
++    // credit: the extra exposure is `amountDue − overpayment` (Phase-A
++    // convention — an overpaying customer extends NO credit, the excess is an
++    // advance we owe back). creditLimit == null → no limit configured → never
++    // blocks; creditLimit == 0 → explicit "no credit allowed" → any credit sale
++    // is blocked (MEDIUM-1.6 fixed 0 silently becoming null/unlimited).
++    // body.overrideCreditLimit === true lets the merchant explicitly force the
++    // sale through (mirrors Vyapar's confirm-and-override prompt).
++    if (!isPurchase) {
++      const preOverpay = Math.max(0, amountPaid - grandTotal)
++      const preNetCredit = Math.max(0, amountDue - preOverpay)
++      const preCheck = checkCreditLimitExposure({
++        currentBalance: party.balance.toNumber(),
++        additionalExposure: preNetCredit,
++        creditLimit: party.creditLimit?.toNumber() ?? null,
++      })
++      if (preCheck.blocked && body.overrideCreditLimit !== true) {
++        throw new InvoiceValidationError(
++          creditLimitErrorMessage({ partyName: party.name, operation: 'this credit sale' }, preCheck, preNetCredit)
++        )
++      }
++    }
+   }
+ 
+   // §ATOMIC-TRANSACTION: All database operations (invoice creation, stock update,
+@@ -459,6 +484,11 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+           saleOperationId,
+           amountPaid,
+           amountDue,
++          // §PHASE-B/HIGH-1.3: a fully-paid invoice records WHEN it was paid —
++          // the authoritative timestamp the A–E grade's avgPaymentDays uses.
++          // (Previously the grade calculator proxied Date.now() at recalc
++          // time — the "days to pay" grew every day the grade recalculated.)
++          paidAt: status === 'paid' ? new Date() : null,
+           paymentMode: body.paymentMode || null,
+           notes: body.notes || null,
+           paymentLandingToken: generateToken(),
+@@ -567,6 +597,30 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+       //              an advance WE hold with them)
+       const overpayment = Math.max(0, amountPaid - grandTotal)
+       if (body.partyId) {
++        // §PHASE-B/HIGH-1.2: race-safe re-verification INSIDE the transaction.
++        // The fast-path check above raced against concurrent invoices/payments
++        // that changed the balance since; the authoritative decision uses the
++        // fresh row. Throwing here rolls back the ENTIRE invoice — no stock,
++        // no balance, no transactions are mutated when the limit is exceeded.
++        if (!isPurchase) {
++          const netCredit = Math.max(0, amountDue - overpayment)
++          const freshParty = await tx.party.findFirst({
++            where: { id: body.partyId, businessId: business.id },
++            select: { name: true, balance: true, creditLimit: true },
++          })
++          if (freshParty) {
++            const txCheck = checkCreditLimitExposure({
++              currentBalance: freshParty.balance.toNumber(),
++              additionalExposure: netCredit,
++              creditLimit: freshParty.creditLimit?.toNumber() ?? null,
++            })
++            if (txCheck.blocked && body.overrideCreditLimit !== true) {
++              throw new InvoiceValidationError(
++                creditLimitErrorMessage({ partyName: freshParty.name, operation: 'this credit sale' }, txCheck, netCredit)
++              )
++            }
++          }
++        }
+         const balanceDelta = isPurchase
+           ? overpayment - amountDue
+           : amountDue - overpayment
+@@ -712,6 +766,36 @@ export async function createInvoice(body: any, business: { id: string }): Promis
+         }
+       }
+ 
++      // §PHASE-B/HIGH-4.2: WALK-IN CASH CAPTURE. A regular POS walk-in sale
++      // (no party) previously created NO Transaction row — the cash in the
++      // drawer was invisible to the EOD Day Summary collections and the
++      // Dashboard Cash-In trend. Now every walk-in sale with cash received
++      // records a 'walk_in_cash_sale' credit row (inside the SAME
++      // $transaction — atomic with the invoice). SalePad walk-ins are
++      // excluded: that path already writes its own 'Cash Sale' ledger row
++      // (double-capture guard). Challan/purchase invoices never apply.
++      if (shouldRecordWalkInCashSale({
++        isPurchase,
++        invoiceType,
++        partyId: body.partyId ?? null,
++        salePadMode: body.salePadMode,
++        amountPaid,
++      })) {
++        await tx.transaction.create({
++          data: {
++            businessId: business.id,
++            partyId: null,
++            type: 'credit',
++            amount: amountPaid,
++            description: `Walk-in sale ${invoiceNumber} — cash portion`,
++            category: 'Cash Sale',
++            invoiceId: inv.id,
++            transactionSubtype: WALK_IN_CASH_SALE_SUBTYPE,
++            source: 'invoice',
++          },
++        })
++      }
++
+       // §STEP7-REWARD-OUTBOX: create the durable reward-accrual work record
+       // INSIDE the same $transaction as the invoice. This is the atomicity
+       // guarantee: if the invoice commits, the outbox row commits; if the
+diff --git a/src/lib/rewards.ts b/src/lib/rewards.ts
+index 2c72e54..b3cf8e8 100755
+--- a/src/lib/rewards.ts
++++ b/src/lib/rewards.ts
+@@ -456,3 +456,200 @@ async function runAccrualTransaction(params: {
+ 
+   return { accrued: true, event: result.event, cycle: result.cycle }
+ }
++
++// ════════════════════════════════════════════════════════════════════════
++// §PHASE-B/HIGH-5.2: VOID REWARD REVERSAL
++//
++// PROBLEM: voiding an invoice reversed stock + party balance + the contra
++// transaction (Phase A), but the CustomerRewardEvent (PROFIT_ACCRUAL) that
++// this invoice contributed to the party's reward cycle stayed — voided
++// sales kept inflating the reward progress forever (reward drift).
++//
++// REVERSAL CONTRACT (safe under concurrency):
++//   1. Find the PROFIT_ACCRUAL event by (businessId, sourceInvoiceId).
++//   2. IDEMPOTENCY GATE — deleteMany FIRST, and only the transaction whose
++//      delete matched 1 row decrements the cycle. Two concurrent reversals
++//      (void + cron race) serialize on the row lock: the loser's deleteMany
++//      matches 0 rows and skips the decrement. Running it twice after the
++//      event is gone is a no-op.
++//   3. Cycle decrement: accumulatedProfit -= event.amount (atomic SQL
++//      decrement — same lost-update protection as accrual's increment).
++//   4. UNLOCK REVERT: if the cycle is still UNLOCKED (reward NOT yet given)
++//      AND the post-reversal accumulated profit is back below the threshold,
++//      flip UNLOCKED → ACTIVE (guarded updateMany) and remove the cycle's
++//      REWARD_UNLOCKED event. The next eligible accrual can unlock it again.
++//      A REWARDED cycle is NEVER reverted — the reward was physically given;
++//      the ledger stays honest by letting accumulatedProfit go negative.
++//   5. OUTBOX CANCEL: any not-yet-processed RewardAccrualOutbox row for the
++//      invoice is terminal-closed (COMPLETED) so the cron never accrues a
++//      voided invoice later. (PROCESSING rows are left alone — the accrual's
++//      own eligibility filter rejects void invoices.)
++// ════════════════════════════════════════════════════════════════════════
++
++export interface RewardReversalPlanInput {
++  /** The PROFIT_ACCRUAL event's amount (profit that was accrued). */
++  eventAmount: number
++  /** Cycle status: ACTIVE | UNLOCKED | REWARDED. */
++  cycleStatus: string
++  /** Cycle's current accumulatedProfit. */
++  cycleAccumulated: number
++  /** Cycle's threshold snapshot. */
++  cycleThreshold: number
++  /** Whether a REWARD_GIVEN event exists for this cycle. */
++  rewardGivenExists: boolean
++}
++
++export interface RewardReversalPlan {
++  /** How much to decrement accumulatedProfit by (the event's amount). */
++  decrementAmount: number
++  /** Whether to flip UNLOCKED → ACTIVE (reward not yet given + back under threshold). */
++  revertUnlock: boolean
++  /** Whether to delete the cycle's REWARD_UNLOCKED event (only when reverting). */
++  deleteUnlockEvent: boolean
++  /** Post-reversal accumulatedProfit (for logging/display). */
++  newAccumulated: number
++}
++
++/**
++ * PURE decision helper — unit-tested, no DB access. The executor
++ * (reverseInvoiceRewardAccrual) follows this plan exactly.
++ */
++export function planRewardReversal(input: RewardReversalPlanInput): RewardReversalPlan {
++  const newAccumulated =
++    Math.round((input.cycleAccumulated - input.eventAmount) * 100) / 100
++  const revertUnlock =
++    input.cycleStatus === 'UNLOCKED' &&
++    !input.rewardGivenExists &&
++    newAccumulated < input.cycleThreshold
++  return {
++    decrementAmount: input.eventAmount,
++    revertUnlock,
++    deleteUnlockEvent: revertUnlock,
++    newAccumulated,
++  }
++}
++
++export interface RewardReversalResult {
++  /** true when a PROFIT_ACCRUAL event was found AND removed by THIS call. */
++  reversed: boolean
++  /** The affected cycle (when known), for logging. */
++  cycleId: string | null
++  /** true when a pending/failed outbox row was terminal-closed. */
++  outboxCancelled: boolean
++}
++
++/** §INTERNAL: the reversal body — runs on the given transaction client. */
++async function runRewardReversal(
++  tx: Prisma.TransactionClient,
++  businessId: string,
++  invoiceId: string,
++): Promise<RewardReversalResult> {
++  // 1. Find this invoice's PROFIT_ACCRUAL event.
++  const event = await tx.customerRewardEvent.findFirst({
++    where: { businessId, sourceInvoiceId: invoiceId, eventType: 'PROFIT_ACCRUAL' },
++    select: { id: true, cycleId: true, amount: true, eventType: true },
++  })
++
++  // 2. OUTBOX CANCEL — terminal-close any un-processed work row so the cron
++  //    can never accrue a voided invoice (void-before-accrual race window).
++  //    PROCESSING rows are excluded: the cron's own eligibility filter
++  //    (status != 'void') rejects them and completes the row itself.
++  const outboxCancel = await tx.rewardAccrualOutbox.updateMany({
++    where: { invoiceId, status: { in: ['PENDING', 'FAILED', 'PERMANENTLY_FAILED'] } },
++    data: {
++      status: 'COMPLETED',
++      completedAt: new Date(),
++      processingStartedAt: null,
++      claimToken: null,
++      lastError: 'Invoice voided — accrual cancelled (§PHASE-B/HIGH-5.2)',
++    },
++  })
++  const outboxCancelled = outboxCancel.count > 0
++
++  if (!event) {
++    // No accrual exists (walk-in/purchase invoice, or accrual never ran).
++    return { reversed: false, cycleId: null, outboxCancelled }
++  }
++
++  // 3. IDEMPOTENCY GATE — deleteMany FIRST. Only the transaction that
++  //    actually deletes the row performs the decrement; a concurrent (or
++  //    repeated) reversal sees count === 0 and becomes a no-op.
++  const del = await tx.customerRewardEvent.deleteMany({
++    where: { id: event.id, eventType: 'PROFIT_ACCRUAL' },
++  })
++  if (del.count !== 1) {
++    return { reversed: false, cycleId: event.cycleId, outboxCancelled }
++  }
++
++  const amount = event.amount.toNumber()
++
++  // 4. Cycle state + plan.
++  const cycle = await tx.customerRewardCycle.findUnique({
++    where: { id: event.cycleId },
++  })
++  if (!cycle) {
++    // Orphan event (cycle deleted) — removing the event IS the reversal.
++    return { reversed: true, cycleId: event.cycleId, outboxCancelled }
++  }
++  const rewardGiven = await tx.customerRewardEvent.findFirst({
++    where: { cycleId: cycle.id, eventType: 'REWARD_GIVEN' },
++    select: { id: true },
++  })
++  const plan = planRewardReversal({
++    eventAmount: amount,
++    cycleStatus: cycle.status,
++    cycleAccumulated: cycle.accumulatedProfit.toNumber(),
++    cycleThreshold: cycle.threshold.toNumber(),
++    rewardGivenExists: !!rewardGiven,
++  })
++
++  // 5. ATOMIC DECREMENT (same lost-update protection as accrual's increment).
++  await tx.customerRewardCycle.update({
++    where: { id: cycle.id },
++    data: { accumulatedProfit: { decrement: plan.decrementAmount } },
++  })
++
++  // 6. GUARDED unlock revert — only this transaction may flip UNLOCKED →
++  //    ACTIVE; a concurrent winner's flip makes the updateMany match 0.
++  if (plan.revertUnlock) {
++    const flip = await tx.customerRewardCycle.updateMany({
++      where: { id: cycle.id, status: 'UNLOCKED' },
++      data: { status: 'ACTIVE', unlockedAt: null },
++    })
++    if (flip.count === 1) {
++      // The unlock "un-happened" for this cycle — remove its event so the
++      // reward timeline does not show an unlock that no longer holds.
++      await tx.customerRewardEvent.deleteMany({
++        where: { cycleId: cycle.id, eventType: 'REWARD_UNLOCKED' },
++      })
++    }
++  }
++
++  return { reversed: true, cycleId: cycle.id, outboxCancelled }
++}
++
++/**
++ * §PHASE-B/HIGH-5.2: reverse the reward accrual of a (being-)voided invoice.
++ *
++ * Safe to call:
++ *   - INSIDE the void $transaction (pass `tx`) — atomic with the void itself.
++ *   - AGAIN after commit (no tx) — idempotent no-op when the event is gone;
++ *     this closes the tiny race where the outbox cron accrued the invoice
++ *     while the void transaction was in flight.
++ *   - MULTIPLE times concurrently — the deleteMany-first gate serializes.
++ *
++ * NEVER reverses a REWARDED cycle's status (the reward was physically given);
++ * the profit ledger stays honest by letting accumulatedProfit go negative.
++ */
++export async function reverseInvoiceRewardAccrual(
++  businessId: string,
++  invoiceId: string,
++  tx?: Prisma.TransactionClient,
++): Promise<RewardReversalResult> {
++  if (tx) {
++    return runRewardReversal(tx, businessId, invoiceId)
++  }
++  return db.$transaction((t) => runRewardReversal(t, businessId, invoiceId), {
++    timeout: 30000,
++  })
++}
+diff --git a/src/lib/sales-mix.ts b/src/lib/sales-mix.ts
+new file mode 100644
+index 0000000..ae07710
+--- /dev/null
++++ b/src/lib/sales-mix.ts
+@@ -0,0 +1,97 @@
++// BizLedger — §PHASE-B/HIGH-4.2: Cash vs Credit sales split (shared semantics).
++//
++// Single source of truth for the cash/credit sales-mix contract, used by:
++//   - /api/reports        (P&L salesMix — SQL _sum mirrors computeSalesMixAmounts)
++//   - /api/dashboard      (range cards + per-bucket trend via computeSalesMixAmounts)
++//   - invoice-service     (shouldRecordWalkInCashSale — walk-in POS capture)
++//
++// §DEFINITIONS (Vyapar "Cash vs Credit" report standard):
++//   cashSales   = SUM(amountPaid)  — money that came in AT sale time
++//   creditSales = SUM(amountDue)   — the credit extended (receivable booked)
++//   Overpaid invoices (amountPaid > grandTotal) count the full paid amount as
++//   cash-in — the excess is an advance the merchant holds, not credit.
++//
++// §WALK-IN CASH CAPTURE (the EOD blind spot):
++//   Regular POS walk-in sales (no party) created NO Transaction row, so the
++//   Day Summary (EOD) collections and the Cash-In trend missed that cash
++//   entirely. Walk-in cash sales now record a dedicated ledger row
++//   (type='credit', transactionSubtype='walk_in_cash_sale') — EOD picks it
++//   up via the type='credit' aggregate; the dashboard cash-in lists include
++//   the subtype. SalePad walk-ins keep their own pre-existing
++//   'Cash Sale' ledger row (double-capture guard).
++
++export interface SalesMixInvoiceLite {
++  amountPaid: number
++  amountDue: number
++}
++
++export interface SalesMix {
++  cashSales: number
++  creditSales: number
++}
++
++/**
++ * Pure cash/credit split over an invoice list. Guarded against NaN/negative
++ * inputs (treated as 0) so a bad row can never poison the aggregate.
++ * Results rounded to 2dp (money display).
++ */
++export function computeSalesMixAmounts(invoices: SalesMixInvoiceLite[]): SalesMix {
++  let cash = 0
++  let credit = 0
++  for (const inv of invoices) {
++    const paid = Number(inv.amountPaid)
++    const due = Number(inv.amountDue)
++    if (Number.isFinite(paid) && paid > 0) cash += paid
++    if (Number.isFinite(due) && due > 0) credit += due
++  }
++  return {
++    cashSales: Math.round(cash * 100) / 100,
++    creditSales: Math.round(credit * 100) / 100,
++  }
++}
++
++export interface WalkInCashSaleCheckInput {
++  /** Invoice direction — purchases extend no credit and take no cash-in. */
++  isPurchase: boolean
++  /** 'sales' | 'retail' | 'challan' | 'purchase' */
++  invoiceType: string
++  /** Walk-in = no party attached. */
++  partyId: string | null | undefined
++  /** SalePad already writes its own 'Cash Sale' ledger row for walk-ins. */
++  salePadMode: boolean | undefined
++  /** Cash actually received at sale time. */
++  amountPaid: number
++}
++
++/**
++ * Should the invoice path ALSO record a walk-in cash-sale Transaction row?
++ *
++ * Guards:
++ *   - sales/retail invoices only (challan = delivery note, no cash)
++ *   - no party (walk-in) — party invoices already create ledger rows
++ *   - NOT SalePad mode (its own walk-in row would double-capture)
++ *   - some cash actually received
++ */
++export function shouldRecordWalkInCashSale(input: WalkInCashSaleCheckInput): boolean {
++  if (input.isPurchase) return false
++  if (input.invoiceType !== 'sales' && input.invoiceType !== 'retail') return false
++  if (input.partyId) return false
++  if (input.salePadMode === true) return false
++  return Number.isFinite(input.amountPaid) && input.amountPaid > 0
++}
++
++/** The authoritative subtype used for the walk-in cash-sale ledger row. */
++export const WALK_IN_CASH_SALE_SUBTYPE = 'walk_in_cash_sale'
++
++/**
++ * §CASH-IN-SUBTYPES: the authoritative set of Transaction subtypes that
++ * represent real money reaching the drawer. Mirrors (and extends) the
++ * dashboard card's SQL list — keep the two in sync.
++ */
++export const CASH_IN_SUBTYPES = [
++  'manual_cash_in',
++  'customer_collection',
++  'customer_advance',
++  'online_order_prepaid',
++  WALK_IN_CASH_SALE_SUBTYPE,
++] as const
+diff --git a/src/lib/stock-engine.ts b/src/lib/stock-engine.ts
+index c89bef7..d0ddc6a 100755
+--- a/src/lib/stock-engine.ts
++++ b/src/lib/stock-engine.ts
+@@ -91,3 +91,85 @@ export function hasEnoughLooseStock(product: ProductStock, qty: number): boolean
+   const total = getTotalInSubUnits(product)
+   return total >= qty
+ }
++
++// ─────────────────────────────────────────────────────────────────────────────
++// §PHASE-B/HIGH-3.2: Weighted-Average Purchase Price
++//
++// PROBLEM: restocks at a NEW price used to leave Product.purchasePrice at the
++// old value (or PO receive overwrote it wholesale), so Reports P&L and the
++// invoice COGS snapshot silently used stale cost — profit margin drifted
++// every time supplier prices changed.
++//
++// FIX (Tally/Vyapar standard moving-weighted-average):
++//   newAvg = (unitsOnHand × oldAvg + unitsIncoming × newPrice) / (unitsOnHand + unitsIncoming)
++//
++// Guarded degenerate cases:
++//   - unknown incoming price (<= 0 / NaN)  → keep the current average
++//   - no existing stock (unitsOnHand <= 0) → adopt the incoming price exactly
++//   - no incoming units (<= 0)              → keep the current average
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Total bulk-EQUIVALENT units on hand — bulk stock plus the loose pool
++ * expressed in bulk units via the conversion factor (loose kg / 25 = bags).
++ * Used as the valuation weight so cut-open bags are not free in the average.
++ */
++export function effectiveBulkUnits(product: {
++  stock: number
++  looseStock?: number | null
++  retailEnabled?: boolean | null
++  conversionFactor?: number | null
++}): number {
++  const loose = product.looseStock ?? 0
++  const factor =
++    product.retailEnabled && product.conversionFactor && product.conversionFactor > 0
++      ? product.conversionFactor
++      : 0
++  return product.stock + (factor > 0 ? loose / factor : 0)
++}
++
++export interface WeightedAveragePriceInput {
++  /** Bulk-equivalent units currently on hand (see effectiveBulkUnits). */
++  currentQty: number
++  /** Current weighted-average purchase price per bulk unit. */
++  currentPrice: number
++  /** Incoming units at the new price. */
++  incomingQty: number
++  /** Per-unit price of the incoming goods. */
++  incomingPrice: number
++}
++
++/**
++ * Pure moving weighted-average — no DB access, unit-tested. Result is rounded
++ * to 2dp (Product.purchasePrice is Decimal(18,2)) so the DB never re-rounds.
++ */
++export function computeWeightedAveragePrice(input: WeightedAveragePriceInput): number {
++  const { currentQty, currentPrice, incomingQty, incomingPrice } = input
++  const safeCurrentPrice = Number.isFinite(currentPrice) ? currentPrice : 0
++  const safeIncomingPrice = Number.isFinite(incomingPrice) ? incomingPrice : 0
++  const safeCurrentQty = Number.isFinite(currentQty) ? currentQty : 0
++  const safeIncomingQty = Number.isFinite(incomingQty) ? incomingQty : 0
++
++  // Unknown new price → the incoming goods carry no pricing signal: keep the
++  // current average (do NOT zero out the product's cost basis).
++  if (safeIncomingPrice <= 0) {
++    return round2(safeCurrentPrice)
++  }
++  // No existing inventory to blend with → the incoming price IS the cost.
++  if (safeCurrentQty <= 0) {
++    return round2(safeIncomingPrice)
++  }
++  // Nothing incoming → average unchanged.
++  if (safeIncomingQty <= 0) {
++    return round2(safeCurrentPrice)
++  }
++
++  const blended =
++    (safeCurrentQty * safeCurrentPrice + safeIncomingQty * safeIncomingPrice) /
++    (safeCurrentQty + safeIncomingQty)
++  return round2(blended)
++}
++
++function round2(v: number): number {
++  return Math.round(v * 100) / 100
++}
+diff --git a/src/lib/types.ts b/src/lib/types.ts
+index 4f31c4a..6199a28 100755
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -169,6 +169,9 @@ export interface Invoice {
+   grandTotal: number
+   amountPaid: number
+   amountDue: number
++  // §PHASE-B/HIGH-1.3: when the invoice was FIRST fully paid (status → 'paid').
++  // null for unpaid/partial and legacy rows created before the column.
++  paidAt?: string | null
+   paymentMode?: string | null
+   notes?: string | null
+   paymentLandingToken?: string | null
+diff --git a/tests/unit/notification-correctness.test.ts b/tests/unit/notification-correctness.test.ts
+index 1de9f55..953f926 100755
+--- a/tests/unit/notification-correctness.test.ts
++++ b/tests/unit/notification-correctness.test.ts
+@@ -541,26 +541,36 @@ async function main() {
+   console.log('\nR. STATIC: Migration file contract (file read, NOT PostgreSQL execution)')
+   {
+     const fs = await import('fs')
++    // §REBASELINE-FIX: the original 2026-09-08 channel-preferences migration
++    // (and its one-time jsonb DML backfill) was consolidated into the
++    // canonical chain during the migration re-baseline — the table now
++    // lives in the idempotent heal migration (20261126060000), which uses
++    // CREATE TABLE IF NOT EXISTS instead of ON CONFLICT DML. The schema
++    // contract is verified against the CURRENT chain.
+     const migrationSql = fs.readFileSync(
+-      'prisma/migrations/20260908000000_add_notification_channel_preferences/migration.sql',
++      'prisma/migrations/20261126060000_heal_production_schema/migration.sql',
+       'utf-8'
+     )
+ 
+-    assert(migrationSql.includes('CREATE TABLE "NotificationChannelPreference"'), 'R1: CREATE TABLE present')
+-    assert(migrationSql.includes('CREATE UNIQUE INDEX "NotificationChannelPreference_businessId_key_key"'), 'R2: UNIQUE INDEX on (businessId, key)')
+-    assert(migrationSql.includes('FOREIGN KEY'), 'R3: FK to Business')
++    assert(/CREATE TABLE IF NOT EXISTS "NotificationChannelPreference"/.test(migrationSql), 'R1: idempotent CREATE TABLE present')
++    assert(/CREATE UNIQUE INDEX IF NOT EXISTS "NotificationChannelPreference_businessId_key_key"/.test(migrationSql), 'R2: UNIQUE INDEX on (businessId, key)')
++    assert(migrationSql.includes('"NotificationChannelPreference" ADD CONSTRAINT "NotificationChannelPreference_businessId_fkey"'), 'R3: FK to Business')
+     const sqlCode = migrationSql.split('\n').filter(l => !l.trim().startsWith('--')).join('\n')
+     assert(!sqlCode.includes('gen_random_uuid'), 'R4: no gen_random_uuid in SQL code')
+     // §PRECISE-TYPEOF-CHECK: 'typeof(' is a SQLite-only function. The substring
+     // check must NOT false-positive on PostgreSQL's 'jsonb_typeof('. We strip
+     // SQL comments first, then match 'typeof(' only when NOT preceded by
+-    // 'jsonb_'. (jsonb_typeof() is a VALID PostgreSQL function used here.)
++    // 'jsonb_'. (jsonb_typeof() is a VALID PostgreSQL function.)
+     const typeofMatches = sqlCode.match(/(?<!jsonb_)typeof\(/g)
+     assert(typeofMatches === null, `R5: no standalone typeof() (SQLite-only) — found ${typeofMatches?.length ?? 0} matches`)
+-    assert(migrationSql.includes('jsonb_typeof'), 'R5b: uses jsonb_typeof() (valid PostgreSQL function)')
+-    assert(migrationSql.includes('jsonb_each_text'), 'R6: uses jsonb_each_text (PostgreSQL JSON)')
+-    assert(migrationSql.includes('ON CONFLICT'), 'R7: uses ON CONFLICT (idempotent DML)')
+-    assert(migrationSql.includes('CONTINUE'), 'R8: per-business exception handling')
++    // §REBASELINE-FIX: the one-time jsonb backfill (jsonb_typeof /
++    // jsonb_each_text / ON CONFLICT / CONTINUE) belonged to the retired
++    // migration and no longer exists in the canonical chain. The current
++    // chain's idempotency contract is IF NOT EXISTS DDL:
++    assert(migrationSql.includes('CREATE TABLE IF NOT EXISTS'), 'R6: heal migration uses idempotent IF NOT EXISTS DDL')
++    assert(migrationSql.includes('IF NOT EXISTS (SELECT 1 FROM pg_catalog'), 'R7: guarded constraint checks (no blind re-ADD)')
++    const lockToml = fs.readFileSync('prisma/migrations/migration_lock.toml', 'utf-8')
++    assert(lockToml.includes('postgresql'), 'R8: migration_lock.toml declares postgresql provider')
+   }
+ 
+   await cleanupTestBusiness()
+diff --git a/tests/unit/notification-wrapper-handlers.test.ts b/tests/unit/notification-wrapper-handlers.test.ts
+index e92f4af..ed840de 100755
+--- a/tests/unit/notification-wrapper-handlers.test.ts
++++ b/tests/unit/notification-wrapper-handlers.test.ts
+@@ -446,13 +446,18 @@ async function main() {
+   console.log('\nM. STATIC: Migration file contract (file read, NOT PostgreSQL execution)')
+   {
+     const fs = await import('fs')
++    // §REBASELINE-FIX: the original 2026-09-08 channel-preferences migration
++    // (and its one-time jsonb DML backfill) was consolidated into the
++    // canonical chain during the migration re-baseline — the table now
++    // lives in the idempotent heal migration (20261126060000), which uses
++    // CREATE TABLE IF NOT EXISTS instead of ON CONFLICT DML.
+     const migrationSql = fs.readFileSync(
+-      'prisma/migrations/20260908000000_add_notification_channel_preferences/migration.sql',
++      'prisma/migrations/20261126060000_heal_production_schema/migration.sql',
+       'utf-8',
+     )
+-    assert(migrationSql.includes('CREATE TABLE "NotificationChannelPreference"'), 'M1: CREATE TABLE present')
+-    assert(migrationSql.includes('CREATE UNIQUE INDEX "NotificationChannelPreference_businessId_key_key"'), 'M2: UNIQUE INDEX on (businessId, key)')
+-    assert(migrationSql.includes('FOREIGN KEY'), 'M3: FK to Business')
++    assert(/CREATE TABLE IF NOT EXISTS "NotificationChannelPreference"/.test(migrationSql), 'M1: idempotent CREATE TABLE present')
++    assert(/CREATE UNIQUE INDEX IF NOT EXISTS "NotificationChannelPreference_businessId_key_key"/.test(migrationSql), 'M2: UNIQUE INDEX on (businessId, key)')
++    assert(migrationSql.includes('"NotificationChannelPreference" ADD CONSTRAINT "NotificationChannelPreference_businessId_fkey"'), 'M3: FK to Business')
+     const sqlCode = migrationSql.split('\n').filter(l => !l.trim().startsWith('--')).join('\n')
+     assert(!sqlCode.includes('gen_random_uuid'), 'M4: no gen_random_uuid in SQL code')
+     // §PRECISE-TYPEOF-CHECK: 'typeof(' is a SQLite-only function. The substring
+@@ -461,9 +466,12 @@ async function main() {
+     // 'jsonb_'. (jsonb_typeof() is a VALID PostgreSQL function used here.)
+     const typeofMatches = sqlCode.match(/(?<!jsonb_)typeof\(/g)
+     assert(typeofMatches === null, `M5: no standalone typeof() (SQLite-only) — found ${typeofMatches?.length ?? 0} matches`)
+-    assert(migrationSql.includes('jsonb_typeof'), 'M5b: uses jsonb_typeof() (valid PostgreSQL function)')
+-    assert(migrationSql.includes('jsonb_each_text'), 'M6: uses jsonb_each_text (PostgreSQL JSON)')
+-    assert(migrationSql.includes('ON CONFLICT'), 'M7: uses ON CONFLICT (idempotent DML)')
++    // §REBASELINE-FIX: the one-time jsonb backfill (jsonb_typeof /
++    // jsonb_each_text / ON CONFLICT) belonged to the retired migration and
++    // no longer exists in the canonical chain. The current chain's
++    // idempotency contract is IF NOT EXISTS DDL:
++    assert(migrationSql.includes('CREATE TABLE IF NOT EXISTS'), 'M6: heal migration uses idempotent IF NOT EXISTS DDL')
++    assert(migrationSql.includes('IF NOT EXISTS (SELECT 1 FROM pg_catalog'), 'M7: guarded constraint checks (no blind re-ADD)')
+ 
+     // §PROVIDER-LOCK: migration_lock.toml declares PostgreSQL ONLY. This is
+     // a STATIC file read — we are NOT executing the migration against a
+diff --git a/tests/unit/phase-b-cash-credit-split.test.ts b/tests/unit/phase-b-cash-credit-split.test.ts
+new file mode 100644
+index 0000000..7e7f358
+--- /dev/null
++++ b/tests/unit/phase-b-cash-credit-split.test.ts
+@@ -0,0 +1,145 @@
++/**
++ * §TEST: §PHASE-B/HIGH-4.2 — Cash vs Credit sales split + walk-in cash capture.
++ *
++ * Run: bun tests/unit/phase-b-cash-credit-split.test.ts
++ *
++ * Pins:
++ *   1. computeSalesMixAmounts — cash = SUM(amountPaid), credit = SUM(amountDue).
++ *   2. shouldRecordWalkInCashSale — the walk-in POS ledger-row guard
++ *      (sales/retail only, no party, NOT SalePad, cash received > 0).
++ *   3. EOD capture: a walk-in cash sale produces a type='credit' row the EOD
++ *      collections aggregate (groupBy type) picks up.
++ *   4. Cash-In subtype lists stay in sync with the shared contract
++ *      (dashboard card SQL + chart JS must include walk_in_cash_sale).
++ */
++export {}
++
++// ─── Test Runner ───────────────────────────────────────────────────────────
++let passed = 0
++let failed = 0
++
++function assert(condition: boolean, message: string) {
++  if (condition) {
++    console.log(`  ✅ ${message}`)
++    passed++
++  } else {
++    console.log(`  ❌ ${message}`)
++    failed++
++  }
++}
++
++function approxEqual(a: number, b: number, tolerance = 0.005): boolean {
++  return Math.abs(a - b) < tolerance
++}
++
++const fs = await import('fs')
++
++const {
++  computeSalesMixAmounts,
++  shouldRecordWalkInCashSale,
++  CASH_IN_SUBTYPES,
++  WALK_IN_CASH_SALE_SUBTYPE,
++} = await import('../../src/lib/sales-mix')
++
++// ─── 1. Cash/credit split math ────────────────────────────────────────────
++{
++  const mix = computeSalesMixAmounts([
++    { amountPaid: 500, amountDue: 0 },     // full cash sale
++    { amountPaid: 0, amountDue: 700 },    // full credit sale
++    { amountPaid: 200, amountDue: 300 }, // partial
++  ])
++  assert(approxEqual(mix.cashSales, 700), 'cashSales = 500 + 200 = 700')
++  assert(approxEqual(mix.creditSales, 1000), 'creditSales = 700 + 300 = 1000')
++  // Overpaid invoice: cash counts the full paid amount; credit 0.
++  const over = computeSalesMixAmounts([{ amountPaid: 2500, amountDue: 0 }])
++  assert(approxEqual(over.cashSales, 2500) && approxEqual(over.creditSales, 0), 'overpayment counts fully as cash (advance held)')
++  // Guarded garbage input
++  const dirty = computeSalesMixAmounts([
++    { amountPaid: NaN, amountDue: -50 },
++    { amountPaid: 100, amountDue: 40 },
++  ])
++  assert(approxEqual(dirty.cashSales, 100) && approxEqual(dirty.creditSales, 40), 'NaN/negative rows are ignored, not propagated')
++}
++
++// ─── 2. Walk-in cash capture guard ────────────────────────────────────────
++{
++  const yes = shouldRecordWalkInCashSale({
++    isPurchase: false, invoiceType: 'sales', partyId: null, salePadMode: false, amountPaid: 300,
++  })
++  assert(yes === true, 'walk-in cash sale (no party, sales) → ledger row recorded')
++  const retailYes = shouldRecordWalkInCashSale({
++    isPurchase: false, invoiceType: 'retail', partyId: null, salePadMode: undefined, amountPaid: 120,
++  })
++  assert(retailYes === true, 'retail walk-in cash sale → recorded')
++
++  assert(shouldRecordWalkInCashSale({ isPurchase: true, invoiceType: 'purchase', partyId: null, salePadMode: false, amountPaid: 300 }) === false,
++    'purchase invoice → never (cash OUT, not cash-in)')
++  assert(shouldRecordWalkInCashSale({ isPurchase: false, invoiceType: 'challan', partyId: null, salePadMode: false, amountPaid: 300 }) === false,
++    'challan (delivery note) → never')
++  assert(shouldRecordWalkInCashSale({ isPurchase: false, invoiceType: 'sales', partyId: 'party_1', salePadMode: false, amountPaid: 300 }) === false,
++    'party sale → never (party invoices already create ledger rows)')
++  assert(shouldRecordWalkInCashSale({ isPurchase: false, invoiceType: 'sales', partyId: null, salePadMode: true, amountPaid: 300 }) === false,
++    'SalePad walk-in → never (SalePad writes its own Cash Sale row — double-capture guard)')
++  assert(shouldRecordWalkInCashSale({ isPurchase: false, invoiceType: 'sales', partyId: null, salePadMode: false, amountPaid: 0 }) === false,
++    'fully-credit walk-in (no cash) → no cash row')
++}
++
++// ─── 3. EOD capture simulation (groupBy type over generated rows) ──────────
++{
++  // Mirrors /api/dashboard/eod-summary's txByType.get('credit') aggregation.
++  const txns: Array<{ type: string; subtype: string | null; amount: number; partyId: string | null }> = []
++  // The row createInvoice now writes for a walk-in cash sale:
++  txns.push({ type: 'credit', subtype: WALK_IN_CASH_SALE_SUBTYPE, amount: 450, partyId: null })
++  // A customer collection (money in) also exists today:
++  txns.push({ type: 'credit', subtype: 'customer_collection', amount: 200, partyId: 'p1' })
++  // A credit sale ledger row (receivable, NOT cash):
++  txns.push({ type: 'sale', subtype: 'credit_sale', amount: 800, partyId: 'p1' })
++
++  const byType = new Map<string, number>()
++  for (const t of txns) byType.set(t.type, (byType.get(t.type) ?? 0) + t.amount)
++  const collections = byType.get('credit') ?? 0
++  assert(approxEqual(collections, 650), 'EOD collections sees walk-in cash (450) + collection (200) = 650')
++  // Before Phase B the walk-in row did not exist → collections showed only 200.
++
++  // Cash-In card aggregation (dashboard CASH_IN_SUBTYPES filter):
++  const cashIn = txns
++    .filter((t) => t.type === 'credit' && (CASH_IN_SUBTYPES as readonly string[]).includes(t.subtype as string))
++    .reduce((s, t) => s + t.amount, 0)
++  assert(approxEqual(cashIn, 650), 'Cash-In trend includes walk_in_cash_sale + customer_collection')
++}
++
++// ─── 4. Contract sync: routes must include the walk-in subtype ────────────
++{
++  const dashboardSrc = fs.readFileSync('src/app/api/dashboard/route.ts', 'utf-8')
++  // Card SQL list:
++  const cardSqlList = /transactionSubtype" IN \(\s*'manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'/.test(dashboardSrc)
++  assert(!!cardSqlList, 'dashboard card SQL cash-in list includes walk_in_cash_sale')
++  // Chart JS list:
++  const chartList = dashboardSrc.match(/CASH_IN_SUBTYPES = \['manual_cash_in', 'customer_collection', 'customer_advance', 'online_order_prepaid', 'walk_in_cash_sale'\]/)
++  assert(!!chartList, 'dashboard chart JS cash-in list includes walk_in_cash_sale')
++  // Invoice service writes the row:
++  const invoiceSvcSrc = fs.readFileSync('src/lib/invoice-service.ts', 'utf-8')
++  assert(invoiceSvcSrc.includes('WALK_IN_CASH_SALE_SUBTYPE'), 'invoice-service writes the walk-in cash row via the shared constant')
++  assert(invoiceSvcSrc.includes('shouldRecordWalkInCashSale({'), 'invoice-service routes the decision through the pure guard')
++  // Reports exposes the split:
++  const reportsSrc = fs.readFileSync('src/app/api/reports/route.ts', 'utf-8')
++  assert(reportsSrc.includes('amountPaid: true') && reportsSrc.includes('amountDue: true'), 'reports sales aggregate sums amountPaid + amountDue')
++  assert(reportsSrc.includes('salesMix'), 'reports response carries salesMix')
++  // Dashboard response carries the range split:
++  assert(dashboardSrc.includes('rangeCashSales') && dashboardSrc.includes('rangeCreditSales'), 'dashboard response carries rangeCashSales + rangeCreditSales')
++}
++
++// ─── 5. creditGiven fix (paymentMode heuristic retired) ────────────────────
++{
++  const dashboardSrc = fs.readFileSync('src/app/api/dashboard/route.ts', 'utf-8')
++  assert(!dashboardSrc.includes("inv.paymentMode === 'credit'"), 'creditGiven no longer uses the paymentMode label heuristic')
++  assert(dashboardSrc.includes('const creditGiven = creditSales'), 'creditGiven now measures actual credit extended (SUM amountDue)')
++}
++
++// ─── Summary ───────────────────────────────────────────────────────────────
++console.log('\n==================================================')
++console.log(`✅ Passed: ${passed}`)
++console.log(`❌ Failed: ${failed}`)
++console.log('==================================================')
++
++if (failed > 0) process.exit(1)
+diff --git a/tests/unit/phase-b-credit-limit.test.ts b/tests/unit/phase-b-credit-limit.test.ts
+new file mode 100644
+index 0000000..7048638
+--- /dev/null
++++ b/tests/unit/phase-b-credit-limit.test.ts
+@@ -0,0 +1,161 @@
++/**
++ * §TEST: §PHASE-B/HIGH-1.2 + MEDIUM-1.6 — Credit Limit Enforcement.
++ *
++ * Run: bun tests/unit/phase-b-credit-limit.test.ts
++ *
++ * Verifies the PURE guard logic shared by:
++ *   - invoice creation (credit sales — net exposure = amountDue − overpayment)
++ *   - khata debit entries (manual ledger "you gave" entries)
++ *   - online COD orders (full grandTotal exposure)
++ *   - party PUT/POST creditLimit tri-state preservation (0 ≠ null)
++ *
++ * The DB-facing routes simply delegate to checkCreditLimitExposure(); these
++ * tests pin its contract:
++ *   1. creditLimit == null  → NEVER blocks (no limit configured).
++ *   2. creditLimit == 0     → blocks ANY positive exposure ("no credit allowed").
++ *   3. exposure <= 0       → never blocks (cash sale / overpayment / payment).
++ *   4. blocked ⇔ round2(balance + exposure) > round2(limit) — exact boundary
++ *      lands ON the limit passes (float-noise safe).
++ *   5. Negative balance (supplier payable) grants natural headroom.
++ *   6. Override semantics: the ROUTES check body.overrideCreditLimit === true
++ *      (verified here as a decision function mirroring the routes).
++ */
++export {}
++
++// ─── Test Runner ───────────────────────────────────────────────────────────
++let passed = 0
++let failed = 0
++
++function assert(condition: boolean, message: string) {
++  if (condition) {
++    console.log(`  ✅ ${message}`)
++    passed++
++  } else {
++    console.log(`  ❌ ${message}`)
++    failed++
++  }
++}
++
++// ─── Import the pure guard (relative path — same convention as other suites) ──
++// Using dynamic import so tsconfig path-alias isn't required at runtime.
++const { checkCreditLimitExposure, creditLimitErrorMessage } = await import(
++  '../../src/lib/credit-limit'
++)
++
++// ─── 1. No limit configured → never blocks ────────────────────────────────
++{
++  const r = checkCreditLimitExposure({ currentBalance: 100000, additionalExposure: 99999, creditLimit: null })
++  assert(r.applies === false && r.blocked === false, 'null creditLimit → unlimited → never blocks')
++  const r2 = checkCreditLimitExposure({ currentBalance: 100000, additionalExposure: 99999, creditLimit: undefined })
++  assert(r2.applies === false && r2.blocked === false, 'undefined creditLimit → unlimited → never blocks')
++}
++
++// ─── 2. creditLimit 0 = explicit "no credit allowed" ─────────────────────
++{
++  const r = checkCreditLimitExposure({ currentBalance: 0, additionalExposure: 1, creditLimit: 0 })
++  assert(r.applies === true && r.blocked === true, 'creditLimit 0 blocks any positive exposure (₹1)')
++  // −5 + 10 = +5 > 0 → the zero limit is crossed → blocked
++  const r2 = checkCreditLimitExposure({ currentBalance: -5, additionalExposure: 10, creditLimit: 0 })
++  assert(r2.blocked === true, 'creditLimit 0 blocks an entry that would end POSITIVE (+5)')
++  const r3 = checkCreditLimitExposure({ currentBalance: -50, additionalExposure: 10, creditLimit: null })
++  assert(r3.blocked === false, 'but the SAME entry with limit null passes (0 vs null distinction)')
++  // −50 + 10 = −40 ≤ 0 → still payable, no credit extended → allowed even at limit 0
++  const r4 = checkCreditLimitExposure({ currentBalance: -50, additionalExposure: 10, creditLimit: 0 })
++  assert(r4.blocked === false && r4.resultingExposure === -40, 'resulting exposure is the signed sum (-40, within zero limit)')
++}
++
++// ─── 3. Zero/negative additional exposure never blocks ────────────────────
++{
++  const r = checkCreditLimitExposure({ currentBalance: 5000, additionalExposure: 0, creditLimit: 5000 })
++  assert(r.blocked === false, 'fully-paid sale (exposure 0) never blocks even AT the limit')
++  const r2 = checkCreditLimitExposure({ currentBalance: 5000, additionalExposure: -300, creditLimit: 5000 })
++  assert(r2.blocked === false, 'negative exposure (payment/overpayment) never blocks')
++}
++
++// ─── 4. Boundary: landing exactly ON the limit passes ──────────────────────
++{
++  const r = checkCreditLimitExposure({ currentBalance: 4000, additionalExposure: 1000, creditLimit: 5000 })
++  assert(r.blocked === false, 'balance + exposure == limit exactly → allowed')
++  const r2 = checkCreditLimitExposure({ currentBalance: 4000, additionalExposure: 1000.01, creditLimit: 5000 })
++  assert(r2.blocked === true, 'one paisa over the limit → blocked')
++  // Float-noise safety: 0.1 + 0.2 === 0.30000000000000004 must NOT block at limit 0.3
++  const r3 = checkCreditLimitExposure({ currentBalance: 0.1, additionalExposure: 0.2, creditLimit: 0.3 })
++  assert(r3.blocked === false, 'float noise (0.1+0.2 vs 0.3) does not spuriously block')
++}
++
++// ─── 5. Invoice net-exposure math (Phase-A overpayment convention) ─────────
++{
++  // Credit sale: grandTotal 2000, paid 500 → due 1500, overpay 0 → exposure 1500
++  const grandTotal = 2000, amountPaid = 500
++  const amountDue = Math.max(0, grandTotal - amountPaid)
++  const overpayment = Math.max(0, amountPaid - grandTotal)
++  const netCredit = Math.max(0, amountDue - overpayment)
++  assert(netCredit === 1500, 'partial sale: net credit exposure = amountDue (1500)')
++  const r = checkCreditLimitExposure({ currentBalance: 1000, additionalExposure: netCredit, creditLimit: 2000 })
++  assert(r.blocked === true, 'partial sale pushing exposure to 2500 > limit 2000 → blocked')
++
++  // Overpaid sale: grandTotal 2000, paid 2500 → due 0, overpay 500 → exposure 0
++  const amountDue2 = Math.max(0, 2000 - 2500)
++  const overpayment2 = Math.max(0, 2500 - 2000)
++  const netCredit2 = Math.max(0, amountDue2 - overpayment2)
++  const r2 = checkCreditLimitExposure({ currentBalance: 1999.99, additionalExposure: netCredit2, creditLimit: 2000 })
++  assert(netCredit2 === 0 && r2.blocked === false, 'overpaid sale extends NO credit — never blocks')
++}
++
++// ─── 6. Supplier payable headroom (khata debit settling a payable) ─────────
++{
++  // Supplier owes: balance −10000, limit 5000. We pay 8000 → −2000 → allowed.
++  const r = checkCreditLimitExposure({ currentBalance: -10000, additionalExposure: 8000, creditLimit: 5000 })
++  assert(r.blocked === false, 'paying down a supplier payable (−2000 result) passes under limit')
++  // Over-paying the supplier into receivable: −10000 + 16000 = +6000 > 5000 → blocked
++  const r2 = checkCreditLimitExposure({ currentBalance: -10000, additionalExposure: 16000, creditLimit: 5000 })
++  assert(r2.blocked === true, 'supplier advance pushing balance to +6000 > limit 5000 → blocked')
++}
++
++// ─── 7. Route override semantics (mirrors the guard used in all 3 routes) ──
++{
++  // shouldReject mirrors the routes' actual condition: reject when blocked
++  // UNLESS the client explicitly forced it with overrideCreditLimit === true.
++  const shouldReject = (blocked: boolean, overrideCreditLimit: unknown) =>
++    blocked && overrideCreditLimit !== true
++  assert(shouldReject(true, true) === false, 'overrideCreditLimit=true lets a blocked sale through')
++  assert(shouldReject(true, false) === true, 'override=false keeps the block')
++  assert(shouldReject(true, undefined) === true, 'missing override keeps the block')
++  assert(shouldReject(true, 'true') === true, 'string "true" does NOT count as override (strict boolean)')
++  assert(shouldReject(false, false) === false, 'non-blocked sale passes regardless')
++}
++
++// ─── 8. Error message contract (merchant-actionable wording) ──────────────
++{
++  const r = checkCreditLimitExposure({ currentBalance: 4000, additionalExposure: 1500, creditLimit: 5000 })
++  const msg = creditLimitErrorMessage({ partyName: 'Rahim Traders', operation: 'this credit sale' }, r, 1500)
++  assert(msg.includes('Rahim Traders'), 'message names the party')
++  assert(msg.includes('5,500.00'), 'message shows the resulting exposure (₹5,500.00)')
++  assert(msg.includes('5,000.00'), 'message shows the configured limit (₹5,000.00)')
++  assert(msg.toLowerCase().includes('credit limit'), 'message says "credit limit"')
++}
++
++// ─── 9. MEDIUM-1.6: party-form / PUT payload mapping contract ─────────────
++// Mirrors the tri-state mapping now used by /api/parties (POST + PUT) and
++// party-form.tsx: undefined → keep (PUT only), null/'' → clear, 0 → keep as 0.
++{
++  const mapClientCreditLimit = (v: unknown): number | null | undefined => {
++    if (v === undefined) return undefined // PUT: column untouched
++    if (v === null || v === '') return null // limit cleared
++    return Number(v)
++  }
++  assert(mapClientCreditLimit(0) === 0, 'payload 0 maps to 0 (no longer null!)')
++  assert(mapClientCreditLimit('0') === 0, 'payload "0" maps to 0')
++  assert(mapClientCreditLimit(null) === null, 'payload null maps to null (cleared)')
++  assert(mapClientCreditLimit('') === null, 'payload "" maps to null (cleared)')
++  assert(mapClientCreditLimit(undefined) === undefined, 'payload undefined leaves the column untouched')
++  assert(mapClientCreditLimit(5000) === 5000, 'payload 5000 maps to 5000')
++}
++
++// ─── Summary ───────────────────────────────────────────────────────────────
++console.log('\n==================================================')
++console.log(`✅ Passed: ${passed}`)
++console.log(`❌ Failed: ${failed}`)
++console.log('==================================================')
++
++if (failed > 0) process.exit(1)
+diff --git a/tests/unit/phase-b-paid-at-grading.test.ts b/tests/unit/phase-b-paid-at-grading.test.ts
+new file mode 100644
+index 0000000..32f5887
+--- /dev/null
++++ b/tests/unit/phase-b-paid-at-grading.test.ts
+@@ -0,0 +1,188 @@
++/**
++ * §TEST: §PHASE-B/HIGH-1.3 + MEDIUM-1.4/1.5 — paidAt grading + invoice filter.
++ *
++ * Run: bun tests/unit/phase-b-paid-at-grading.test.ts
++ *
++ * Pins the A–E grading semantics after Phase B:
++ *   1. avgPaymentDays uses Invoice.paidAt (authoritative full-payment stamp)
++ *      instead of the OLD Date.now() proxy — which inflated the average on
++ *      EVERY recalculation and made payment speed drift worse daily.
++ *   2. Legacy rows (paidAt NULL) fall back to updatedAt — a ONE-TIME
++ *      approximation, stable across recalculations.
++ *   3. filterGradeableSaleInvoices: void / purchase / challan invoices are
++ *      excluded from grading inputs (payment speed, lifetime volume, discount).
++ *   4. paidAt lifecycle on invoice PUT: stamp on first 'paid', KEEP the
++ *      original stamp on paid→paid edits, CLEAR on paid→partial.
++ */
++export {}
++
++// ─── Test Runner ───────────────────────────────────────────────────────────
++let passed = 0
++let failed = 0
++
++function assert(condition: boolean, message: string) {
++  if (condition) {
++    console.log(`  ✅ ${message}`)
++    passed++
++  } else {
++    console.log(`  ❌ ${message}`)
++    failed++
++  }
++}
++
++function approxEqual(a: number, b: number, tolerance = 0.01): boolean {
++  return Math.abs(a - b) < tolerance
++}
++
++const DAY = 86400000
++const iso = (offsetDays: number, base = Date.now()) =>
++  new Date(base + offsetDays * DAY).toISOString()
++
++const { filterGradeableSaleInvoices, computeAvgPaymentDays } = await import(
++  '../../src/lib/grade-calculator'
++)
++
++// ─── 1. paidAt is authoritative (no more Date.now() drift) ───────────────
++{
++  // Invoice created 30 days ago, paid 10 days after creation. Regardless of
++  // WHEN the grade recalculates (today / next year), days-to-pay stays 10.
++  const created = iso(-30)
++  const paid = iso(-20)
++  const avg = computeAvgPaymentDays([
++    { status: 'paid', type: 'sales', createdAt: created, paidAt: paid },
++  ])
++  assert(approxEqual(avg ?? -1, 10), 'paidAt-based days-to-pay = 10 (stable across recalcs)')
++  assert(
++    computeAvgPaymentDays([
++      { status: 'paid', type: 'sales', createdAt: created, paidAt: paid },
++    ]) === computeAvgPaymentDays([
++      { status: 'paid', type: 'sales', createdAt: created, paidAt: paid },
++    ]),
++    'repeated recalcs return the SAME value (old Date.now() proxy grew daily)'
++  )
++}
++
++// ─── 2. Immediate full payment = 0 days (cash sale) ───────────────────────
++{
++  const now = new Date().toISOString()
++  const avg = computeAvgPaymentDays([
++    { status: 'paid', type: 'retail', createdAt: now, paidAt: now },
++  ])
++  assert(approxEqual(avg ?? -1, 0, 0.001), 'paid at creation → 0 days (cash sale)')
++}
++
++// ─── 3. Legacy rows fall back to updatedAt (stable approximation) ─────────
++{
++  const created = iso(-40)
++  const updated = iso(-25) // paid sometime before this edit, last touched day -25
++  const avg = computeAvgPaymentDays([
++    { status: 'paid', type: 'sales', createdAt: created, updatedAt: updated, paidAt: null },
++  ])
++  assert(approxEqual(avg ?? -1, 15), 'legacy paid row without paidAt → updatedAt proxy (15d)')
++  // Mixed: one exact + one legacy → mean of both
++  const mixed = computeAvgPaymentDays([
++    { status: 'paid', type: 'sales', createdAt: iso(-30), paidAt: iso(-20) }, // 10d
++    { status: 'paid', type: 'sales', createdAt: iso(-40), updatedAt: iso(-25), paidAt: null }, // 15d
++  ])
++  assert(approxEqual(mixed ?? -1, 12.5), 'mixed exact + legacy → averaged (12.5d)')
++}
++
++// ─── 4. Only fully-paid invoices contribute; none → null ──────────────────
++{
++  assert(computeAvgPaymentDays([]) === null, 'no invoices → null (neutral score)')
++  const unpaidOnly = computeAvgPaymentDays([
++    { status: 'unpaid', type: 'sales', createdAt: iso(-90) },
++    { status: 'partial', type: 'retail', createdAt: iso(-60) },
++  ])
++  assert(unpaidOnly === null, 'unpaid/partial only → null (no payment date exists)')
++  const avg = computeAvgPaymentDays([
++    { status: 'unpaid', type: 'sales', createdAt: iso(-90) },           // ignored
++    { status: 'paid', type: 'sales', createdAt: iso(-12), paidAt: iso(-9) }, // 3d
++  ])
++  assert(approxEqual(avg ?? -1, 3), 'unpaid rows are ignored in the average (3d)')
++}
++
++// ─── 5. MEDIUM-1.4/1.5: gradeable filter — void/purchase/challan excluded ──
++{
++  const rows = [
++    { status: 'paid', type: 'sales', createdAt: iso(-10), paidAt: iso(-5) },      // ✔ 5d
++    { status: 'void', type: 'sales', createdAt: iso(-10), paidAt: iso(-5) },      // ✘ void
++    { status: 'paid', type: 'purchase', createdAt: iso(-10), paidAt: iso(-5) },  // ✘ supplier flow
++    { status: 'paid', type: 'challan', createdAt: iso(-10), paidAt: iso(-5) },   // ✘ delivery note
++    { status: 'paid', type: 'retail', createdAt: iso(-4), paidAt: iso(-2) },      // ✔ 2d
++  ]
++  const gradeable = filterGradeableSaleInvoices(rows)
++  assert(gradeable.length === 2, 'filter keeps only sales/retail non-void (2 of 5)')
++  assert(gradeable.every((i) => i.type === 'sales' || i.type === 'retail'), 'kept rows are sale types')
++  const avg = computeAvgPaymentDays(gradeable)
++  assert(approxEqual(avg ?? -1, 3.5), 'payment speed over gradeable rows only (5d+2d)/2 = 3.5d')
++  // Void must not leak into lifetime volume either (same filter feeds it):
++  // give each row a grandTotal and verify only the gradeable rows are summed.
++  const rowsWithTotals = [
++    { status: 'paid', type: 'sales', createdAt: iso(-10), paidAt: iso(-5), grandTotal: 100 },
++    { status: 'void', type: 'sales', createdAt: iso(-10), paidAt: iso(-5), grandTotal: 1000 },
++    { status: 'paid', type: 'purchase', createdAt: iso(-10), paidAt: iso(-5), grandTotal: 5000 },
++    { status: 'paid', type: 'challan', createdAt: iso(-10), paidAt: iso(-5), grandTotal: 700 },
++    { status: 'paid', type: 'retail', createdAt: iso(-4), paidAt: iso(-2), grandTotal: 50 },
++  ]
++  const gradeableTotals = filterGradeableSaleInvoices(rowsWithTotals)
++  const lifetimeTotal = gradeableTotals.reduce((s, i) => s + i.grandTotal, 0)
++  assert(lifetimeTotal === 150, 'lifetime volume counts only the 2 gradeable rows (100+50, void/purchase/challan excluded)')
++}
++
++// ─── 6. paidAt lifecycle on invoice PUT (mirrors /api/invoices/[id]) ──────
++{
++  // The route's exact expression:
++  const nextPaidAt = (
++    prevDue: number, existingPaidAt: Date | null, newDue: number, now: Date
++  ): Date | null =>
++    newDue <= 0
++      ? (prevDue <= 0 && existingPaidAt ? existingPaidAt : now)
++      : null
++
++  const t0 = new Date('2026-12-01T10:00:00Z')
++  const t1 = new Date('2026-12-08T10:00:00Z')
++
++  // unpaid → paid: stamp now
++  const stamp = nextPaidAt(500, null, 0, t1)
++  assert(stamp?.getTime() === t1.getTime(), 'unpaid → paid stamps NOW')
++  // paid → paid (payment edit staying full): KEEP original stamp
++  const kept = nextPaidAt(0, t0, 0, t1)
++  assert(kept?.getTime() === t0.getTime(), 'paid → paid keeps the ORIGINAL stamp (no re-stamp)')
++  // paid → partial: clear
++  const cleared = nextPaidAt(0, t0, 300, t1)
++  assert(cleared === null, 'paid → partial clears paidAt')
++  // partial → paid (re-paid): stamp the NEW full-payment time
++  const reStamp = nextPaidAt(300, null, 0, t1)
++  assert(reStamp?.getTime() === t1.getTime(), 'partial → paid re-stamps with the new payment time')
++  // createInvoice convention: paid-at-creation stamps immediately
++  const createStamp = (status: string) => (status === 'paid' ? new Date() : null)
++  assert(createStamp('paid') !== null, 'fully-paid invoice creation stamps paidAt immediately')
++  assert(createStamp('partial') === null, 'partial creation leaves paidAt null')
++}
++
++// ─── 7. Grade signal sanity: faster payment still scores better ───────────
++{
++  // scoreToGrade boundaries (kept from PRD v2 §15.2): <7d = 5, 7–15 = 4 …
++  const speedScore = (days: number | null) => {
++    if (days == null) return 3
++    if (days < 7) return 5
++    if (days <= 15) return 4
++    if (days <= 30) return 3
++    if (days <= 60) return 2
++    return 1
++  }
++  assert(speedScore(0) === 5 && speedScore(6.9) === 5, 'cash-sale speed (<7d) = top score 5')
++  assert(speedScore(10) === 4 && speedScore(15) === 4, '7–15d = 4')
++  assert(speedScore(computeAvgPaymentDays([
++    { status: 'paid', type: 'sales', createdAt: iso(-10), paidAt: iso(-5) },
++  ]) ?? 999) === 5, '5-day payment maps to the top speed score end-to-end')
++}
++
++// ─── Summary ───────────────────────────────────────────────────────────────
++console.log('\n==================================================')
++console.log(`✅ Passed: ${passed}`)
++console.log(`❌ Failed: ${failed}`)
++console.log('==================================================')
++
++if (failed > 0) process.exit(1)
+diff --git a/tests/unit/phase-b-void-reward-reversal.test.ts b/tests/unit/phase-b-void-reward-reversal.test.ts
+new file mode 100644
+index 0000000..6648491
+--- /dev/null
++++ b/tests/unit/phase-b-void-reward-reversal.test.ts
+@@ -0,0 +1,186 @@
++/**
++ * §TEST: §PHASE-B/HIGH-5.2 — Void Reward Reversal.
++ *
++ * Run: bun tests/unit/phase-b-void-reward-reversal.test.ts
++ *
++ * Pins the reversal decision tree (planRewardReversal) + the executor's
++ * safety contract as wired into DELETE /api/invoices/[id]:
++ *   1. Event removed → cycle profit decremented by the event amount.
++ *   2. UNLOCKED + reward NOT given + back under threshold → revert to ACTIVE
++ *      + delete the REWARD_UNLOCKED event.
++ *   3. REWARDED cycle → status NEVER reverted (reward was physically given);
++ *      accumulatedProfit may go negative — the honest ledger.
++ *   4. deleteMany-first idempotency gate — concurrent/duplicate reversals
++ *      decrement exactly once.
++ *   5. Void-before-accrual: outbox row terminal-closed, no event needed.
++ */
++export {}
++
++// ─── Test Runner ───────────────────────────────────────────────────────────
++let passed = 0
++let failed = 0
++
++function assert(condition: boolean, message: string) {
++  if (condition) {
++    console.log(`  ✅ ${message}`)
++    passed++
++  } else {
++    console.log(`  ❌ ${message}`)
++    failed++
++  }
++}
++
++function approxEqual(a: number, b: number, tolerance = 0.005): boolean {
++  return Math.abs(a - b) < tolerance
++}
++
++const fs = await import('fs')
++
++const { planRewardReversal } = await import('../../src/lib/rewards')
++
++// ─── 1. Unlock revert: still-locked cycle back under threshold ────────────
++{
++  // Event ₹150 accrued; cycle at ₹450/₹400 (UNLOCKED by this event).
++  // Reversal → ₹300 < ₹400 → unlock must revert.
++  const plan = planRewardReversal({
++    eventAmount: 150,
++    cycleStatus: 'UNLOCKED',
++    cycleAccumulated: 450,
++    cycleThreshold: 400,
++    rewardGivenExists: false,
++  })
++  assert(approxEqual(plan.decrementAmount, 150), 'decrement = the event amount (150)')
++  assert(plan.revertUnlock === true, 'UNLOCKED + not rewarded + under threshold → revert to ACTIVE')
++  assert(plan.deleteUnlockEvent === true, 'REWARD_UNLOCKED event is removed with the revert')
++  assert(approxEqual(plan.newAccumulated, 300), 'post-reversal accumulated = 300')
++}
++
++// ─── 2. Still over threshold after reversal → keep UNLOCKED ────────────────
++{
++  const plan = planRewardReversal({
++    eventAmount: 50,
++    cycleStatus: 'UNLOCKED',
++    cycleAccumulated: 500,
++    cycleThreshold: 400,
++    rewardGivenExists: false,
++  })
++  assert(plan.revertUnlock === false, '450 still ≥ 400 → cycle stays UNLOCKED (no revert)')
++  assert(plan.deleteUnlockEvent === false, 'REWARD_UNLOCKED event is kept')
++}
++
++// ─── 3. REWARDED cycle → NEVER revert status ───────────────────────────────
++{
++  const plan = planRewardReversal({
++    eventAmount: 150,
++    cycleStatus: 'REWARDED',
++    cycleAccumulated: 450,
++    cycleThreshold: 400,
++    rewardGivenExists: true,
++  })
++  assert(plan.revertUnlock === false, 'REWARDED cycle is never reverted (reward was physically given)')
++  assert(approxEqual(plan.newAccumulated, 300), 'profit ledger still decremented (300 — honest even when negative)')
++  const negative = planRewardReversal({
++    eventAmount: 500,
++    cycleStatus: 'REWARDED',
++    cycleAccumulated: 300,
++    cycleThreshold: 400,
++    rewardGivenExists: true,
++  })
++  assert(approxEqual(negative.newAccumulated, -200), 'rewarded cycle can go NEGATIVE (−200) — honest ledger')
++}
++
++// ─── 4. ACTIVE cycle (unlock came from other invoices) ────────────────────
++{
++  const plan = planRewardReversal({
++    eventAmount: 100,
++    cycleStatus: 'ACTIVE',
++    cycleAccumulated: 250,
++    cycleThreshold: 400,
++    rewardGivenExists: false,
++  })
++  assert(plan.revertUnlock === false, 'ACTIVE cycle stays ACTIVE (no unlock to revert)')
++  assert(approxEqual(plan.decrementAmount, 100), 'profit still decremented (100)')
++}
++
++// ─── 5. Idempotency gate simulation (deleteMany-first contract) ───────────
++{
++  // Mirror of the executor: only the call whose deleteMany matched 1 row
++  // performs the decrement. Two sequential reversals:
++  let eventExists = true
++  let accumulated = 450
++  const attemptReversal = (amount: number): { reversed: boolean } => {
++    const del = eventExists ? 1 : 0
++    if (del !== 1) return { reversed: false }
++    eventExists = false
++    accumulated -= amount
++    return { reversed: true }
++  }
++  const first = attemptReversal(150)
++  const second = attemptReversal(150)
++  assert(first.reversed === true && second.reversed === false, 'second reversal is a no-op (event already gone)')
++  assert(approxEqual(accumulated, 300), 'cycle decremented EXACTLY once (450 → 300, not 150)')
++}
++
++// ─── 6. Route wiring contract (static source checks) ──────────────────────
++{
++  const routeSrc = fs.readFileSync('src/app/api/invoices/[id]/route.ts', 'utf-8')
++  const rewardsSrc = fs.readFileSync('src/lib/rewards.ts', 'utf-8')
++  // In-transaction (atomic with the void):
++  assert(routeSrc.includes('reverseInvoiceRewardAccrual(\n        business.id,\n        invoice.id,\n        tx,\n      )'),
++    'void $transaction calls reverseInvoiceRewardAccrual with the tx client')
++  // Post-commit race sweep:
++  assert(routeSrc.includes('reverseInvoiceRewardAccrual(business.id, invoice.id).catch('),
++    'post-commit idempotent sweep closes the void-vs-cron accrual race')
++  // Executor safety contract:
++  assert(rewardsSrc.includes("deleteMany({\n    where: { id: event.id, eventType: 'PROFIT_ACCRUAL' },\n  })"),
++    'reversal deletes the event FIRST (idempotency gate)')
++  assert(rewardsSrc.includes('accumulatedProfit: { decrement: plan.decrementAmount }'),
++    'cycle decrement is an atomic SQL decrement')
++  assert(rewardsSrc.includes("where: { id: cycle.id, status: 'UNLOCKED' }"),
++    'unlock revert is a guarded updateMany (UNLOCKED → ACTIVE only)')
++  assert(rewardsSrc.includes("status: { in: ['PENDING', 'FAILED', 'PERMANENTLY_FAILED'] }"),
++    'outbox rows terminal-closed so the cron never accrues a voided invoice')
++  // Audit trail records the outcome:
++  assert(routeSrc.includes('rewardReversed: voided.rewardReversal?.reversed === true'),
++    'void audit log records the reward reversal outcome')
++}
++
++// ─── 7. Round-trip scenario: accrual → unlock → void reverts both ──────────
++{
++  // Full lifecycle simulation using the pure planner at each step.
++  let accumulated = 0
++  const threshold = 400
++  // Two invoices accrue 250 + 180 → 430 ≥ 400 → unlocked by the second.
++  accumulated += 250
++  accumulated += 180
++  const unlocked = accumulated >= threshold
++  assert(unlocked === true, 'lifecycle: 250 + 180 = 430 ≥ 400 → UNLOCKED')
++  // Void the SECOND invoice (180): 430 − 180 = 250 < 400 → revert unlock.
++  const plan = planRewardReversal({
++    eventAmount: 180,
++    cycleStatus: 'UNLOCKED',
++    cycleAccumulated: accumulated,
++    cycleThreshold: threshold,
++    rewardGivenExists: false,
++  })
++  assert(plan.revertUnlock === true, 'voiding the unlock-crossing invoice reverts the unlock')
++  assert(approxEqual(plan.newAccumulated, 250), 'cycle back to 250 (only the first invoice\'s profit remains)')
++  // Void the FIRST invoice too: 250 − 250 = 0, cycle stays ACTIVE at zero.
++  const plan2 = planRewardReversal({
++    eventAmount: 250,
++    cycleStatus: 'ACTIVE',
++    cycleAccumulated: plan.newAccumulated,
++    cycleThreshold: threshold,
++    rewardGivenExists: false,
++  })
++  assert(approxEqual(plan2.newAccumulated, 0) && plan2.revertUnlock === false,
++    'voiding the last invoice brings the cycle to exactly 0 (no phantom profit)')
++}
++
++// ─── Summary ───────────────────────────────────────────────────────────────
++console.log('\n==================================================')
++console.log(`✅ Passed: ${passed}`)
++console.log(`❌ Failed: ${failed}`)
++console.log('==================================================')
++
++if (failed > 0) process.exit(1)
+diff --git a/tests/unit/phase-b-weighted-average-price.test.ts b/tests/unit/phase-b-weighted-average-price.test.ts
+new file mode 100644
+index 0000000..50e97bc
+--- /dev/null
++++ b/tests/unit/phase-b-weighted-average-price.test.ts
+@@ -0,0 +1,160 @@
++/**
++ * §TEST: §PHASE-B/HIGH-3.2 — Weighted-Average Purchase Price.
++ *
++ * Run: bun tests/unit/phase-b-weighted-average-price.test.ts
++ *
++ * Pins the moving weighted-average cost semantics used by PO Receive and
++ * manual Restock (Tally/Vyapar standard):
++ *   newAvg = (unitsOnHand × oldAvg + unitsIncoming × newPrice) / (total units)
++ *
++ * Guards:
++ *   - unknown incoming price (0/NaN)  → current average kept
++ *   - no existing stock               → incoming price adopted exactly
++ *   - loose pool counts in the weight (cut-open bags are not free)
++ *   - result rounded to 2dp (Decimal(18,2) column)
++ */
++export {}
++
++// ─── Test Runner ───────────────────────────────────────────────────────────
++let passed = 0
++let failed = 0
++
++function assert(condition: boolean, message: string) {
++  if (condition) {
++    console.log(`  ✅ ${message}`)
++    passed++
++  } else {
++    console.log(`  ❌ ${message}`)
++    failed++
++  }
++}
++
++function approxEqual(a: number, b: number, tolerance = 0.005): boolean {
++  return Math.abs(a - b) < tolerance
++}
++
++const { computeWeightedAveragePrice, effectiveBulkUnits } = await import(
++  '../../src/lib/stock-engine'
++)
++
++// ─── 1. Core blend: 10 bags @ ₹500 + 10 bags @ ₹600 → ₹550 ─────────────────
++{
++  const avg = computeWeightedAveragePrice({
++    currentQty: 10, currentPrice: 500, incomingQty: 10, incomingPrice: 600,
++  })
++  assert(approxEqual(avg, 550), '10×₹500 + 10×₹600 → ₹550 (perfect blend)')
++}
++
++// ─── 2. Asymmetric weights ──────────────────────────────────────────────────
++{
++  const avg = computeWeightedAveragePrice({
++    currentQty: 90, currentPrice: 100, incomingQty: 10, incomingPrice: 200,
++  })
++  assert(approxEqual(avg, 110), '90×₹100 + 10×₹200 → ₹110 (new price has only 10% weight)')
++  const avg2 = computeWeightedAveragePrice({
++    currentQty: 1, currentPrice: 100, incomingQty: 100, incomingPrice: 200,
++  })
++  assert(approxEqual(avg2, 199.01), '1×₹100 + 100×₹200 → ₹199.01 (incoming dominates)')
++}
++
++// ─── 3. Sequential receives chain to a true moving average ─────────────────
++{
++  // Receive 1: empty stock, 10 @ ₹400 → ₹400
++  let avg = computeWeightedAveragePrice({
++    currentQty: 0, currentPrice: 0, incomingQty: 10, incomingPrice: 400,
++  })
++  assert(approxEqual(avg, 400), 'first receive on empty stock → ₹400')
++  // Receive 2: 10 on hand @ ₹400, +20 @ ₹550 → (4000 + 11000)/30 = 500
++  avg = computeWeightedAveragePrice({
++    currentQty: 10, currentPrice: avg, incomingQty: 20, incomingPrice: 550,
++  })
++  assert(approxEqual(avg, 500), 'second receive blends to ₹500 (moving average chains)')
++  // Receive 3: 30 on hand @ ₹500, +30 @ ₹600 → (15000 + 18000)/60 = 550
++  avg = computeWeightedAveragePrice({
++    currentQty: 30, currentPrice: avg, incomingQty: 30, incomingPrice: 600,
++  })
++  assert(approxEqual(avg, 550), 'third receive chains to ₹550 (no price jumps)')
++}
++
++// ─── 4. Guards ──────────────────────────────────────────────────────────────
++{
++  // Unknown new price → keep current average (do not zero the cost basis)
++  const keep = computeWeightedAveragePrice({
++    currentQty: 10, currentPrice: 500, incomingQty: 5, incomingPrice: 0,
++  })
++  assert(approxEqual(keep, 500), 'incoming price 0 (unknown) → keeps ₹500')
++  const nanKeep = computeWeightedAveragePrice({
++    currentQty: 10, currentPrice: 500, incomingQty: 5, incomingPrice: NaN,
++  })
++  assert(approxEqual(nanKeep, 500), 'NaN incoming price → keeps ₹500')
++  // No existing stock → adopt incoming price exactly
++  const adopt = computeWeightedAveragePrice({
++    currentQty: 0, currentPrice: 999, incomingQty: 7, incomingPrice: 420,
++  })
++  assert(approxEqual(adopt, 420), 'empty stock → adopts incoming ₹420 exactly')
++  // Nothing incoming → unchanged
++  const none = computeWeightedAveragePrice({
++    currentQty: 10, currentPrice: 500, incomingQty: 0, incomingPrice: 600,
++  })
++  assert(approxEqual(none, 500), 'zero incoming qty → unchanged ₹500')
++  // Negative current stock (legacy drift) → adopt incoming, not a negative blend
++  const neg = computeWeightedAveragePrice({
++    currentQty: -5, currentPrice: 100, incomingQty: 10, incomingPrice: 300,
++  })
++  assert(approxEqual(neg, 300), 'negative on-hand (data drift) → adopts incoming ₹300')
++}
++
++// ─── 5. Rounding to 2dp (Decimal(18,2) never re-rounds) ─────────────────────
++{
++  const avg = computeWeightedAveragePrice({
++    currentQty: 3, currentPrice: 100, incomingQty: 3, incomingPrice: 100.005,
++  })
++  assert(avg === 100.0 || avg === 100.01, `2dp-rounded result (got ${avg})`)
++  const avg2 = computeWeightedAveragePrice({
++    currentQty: 7, currentPrice: 33.333, incomingQty: 3, incomingPrice: 33.337,
++  })
++  assert(Number.isInteger(avg2 * 100), `result is exactly 2dp (got ${avg2})`)
++}
++
++// ─── 6. effectiveBulkUnits: loose pool counts in the weight ────────────────
++{
++  // 10 bags bulk + 25kg loose (1 bag worth, factor 25) → 11 bulk-equivalent
++  const units = effectiveBulkUnits({ stock: 10, looseStock: 25, retailEnabled: true, conversionFactor: 25 })
++  assert(approxEqual(units, 11), '10 bags + 25kg loose (f=25) → 11 bulk-equivalent units')
++  // Retail disabled → loose pool is NOT counted (different pricing dimension)
++  const units2 = effectiveBulkUnits({ stock: 10, looseStock: 25, retailEnabled: false, conversionFactor: 25 })
++  assert(approxEqual(units2, 10), 'retail disabled → loose ignored (10 units)')
++  // Non-retail product has no loose pool at all
++  const units3 = effectiveBulkUnits({ stock: 5, looseStock: 0, conversionFactor: null })
++  assert(approxEqual(units3, 5), 'no conversion factor → bulk stock only (5 units)')
++  // The blended average USES the effective units (route mirrors this):
++  const blended = computeWeightedAveragePrice({
++    currentQty: effectiveBulkUnits({ stock: 10, looseStock: 25, retailEnabled: true, conversionFactor: 25 }),
++    currentPrice: 500,
++    incomingQty: 11,
++    incomingPrice: 610,
++  })
++  assert(approxEqual(blended, 555), '11×₹500 + 11×₹610 → ₹555 (loose pool weighted)')
++}
++
++// ─── 7. PO receive route mirroring (same math the route performs) ───────────
++{
++  // Product: 4 bags @ ₹1000 purchasePrice; PO item: 6 units @ ₹1500
++  const product = { stock: 4, looseStock: 0, retailEnabled: false, purchasePrice: { toNumber: () => 1000 } }
++  const poItem = { quantity: 6, unitPrice: { toNumber: () => 1500 } }
++  const newAvg = computeWeightedAveragePrice({
++    currentQty: effectiveBulkUnits(product as any),
++    currentPrice: product.purchasePrice.toNumber(),
++    incomingQty: poItem.quantity,
++    incomingPrice: poItem.unitPrice.toNumber(),
++  })
++  assert(approxEqual(newAvg, 1300), 'PO receive: 4×₹1000 + 6×₹1500 → ₹1300 (profit margin now real)')
++}
++
++// ─── Summary ───────────────────────────────────────────────────────────────
++console.log('\n==================================================')
++console.log(`✅ Passed: ${passed}`)
++console.log(`❌ Failed: ${failed}`)
++console.log('==================================================')
++
++if (failed > 0) process.exit(1)
+diff --git a/tests/unit/phase16-step2-accounting-subtype.test.ts b/tests/unit/phase16-step2-accounting-subtype.test.ts
+index f75036c..054868a 100755
+--- a/tests/unit/phase16-step2-accounting-subtype.test.ts
++++ b/tests/unit/phase16-step2-accounting-subtype.test.ts
+@@ -185,27 +185,36 @@ async function main() {
+       'schema.dev.prisma: Transaction.source is nullable String?')
+     assert(schemaDevSrc.includes('purchasePriceSnapshot Decimal?'),
+       'schema.dev.prisma: InvoiceItem.purchasePriceSnapshot is nullable Decimal?')
+-    // Verify migration SQL exists
+-    const migrationSql = fs.readFileSync('prisma/migrations/20260830000000_add_accounting_subtype_snapshot/migration.sql', 'utf8')
+-    assert(migrationSql.includes('ALTER TABLE "Transaction" ADD COLUMN "transactionSubtype" TEXT'),
+-      'Migration SQL: ADD COLUMN transactionSubtype TEXT')
+-    assert(migrationSql.includes('ALTER TABLE "Transaction" ADD COLUMN "source" TEXT'),
+-      'Migration SQL: ADD COLUMN source TEXT')
+-    assert(migrationSql.includes('ALTER TABLE "InvoiceItem" ADD COLUMN "purchasePriceSnapshot" DECIMAL(18,2)'),
+-      'Migration SQL: ADD COLUMN purchasePriceSnapshot DECIMAL(18,2)')
+-    // Verify NO DROP / NOT NULL / destructive in the ALTER statements
+-    assert(!migrationSql.includes('DROP'),
+-      'Migration SQL: no DROP statements')
+-    assert(!migrationSql.includes('DELETE'),
+-      'Migration SQL: no DELETE statements')
+-    assert(!migrationSql.includes('TRUNCATE'),
+-      'Migration SQL: no TRUNCATE statements')
+-    // The migration SQL comment contains "no NOT NULL" as documentation.
+-    // The actual ALTER statements must not contain NOT NULL — verify that:
++    // §REBASELINE-FIX: the original 2026-08-30 snapshot migration was
++    // consolidated into the canonical single-baseline
++    // (20261115000000_rebaseline_base) during the migration-chain re-baseline
++    // (commit 0d75f36/1c303e6) — its ALTER TABLE ADD COLUMN statements became
++    // inline columns of the baseline's CREATE TABLE definitions. The contract
++    // is verified against the CURRENT canonical chain instead.
++    const migrationSql = fs.readFileSync('prisma/migrations/20261115000000_rebaseline_base/migration.sql', 'utf8')
++    assert(migrationSql.includes('"transactionSubtype" TEXT'),
++      'Baseline SQL: Transaction.transactionSubtype TEXT column present')
++    assert(migrationSql.includes('"source" TEXT'),
++      'Baseline SQL: Transaction.source TEXT column present')
++    assert(migrationSql.includes('"purchasePriceSnapshot" DECIMAL(18,2)'),
++      'Baseline SQL: InvoiceItem.purchasePriceSnapshot DECIMAL(18,2) column present')
++    // Verify NO destructive DDL in the baseline. NOTE: "ON DELETE CASCADE"
++    // inside FK clauses is NOT a destructive statement (it is FK referential
++    // action) — so the check matches DML 'DELETE FROM' and DDL DROP/TRUNCATE
++    // keywords, not the bare substrings.
++    const sqlNoComments = migrationSql.split('\n').filter(l => !l.trim().startsWith('--')).join('\n')
++    assert(!/\bDROP\s+(TABLE|COLUMN|INDEX|CONSTRAINT|SCHEMA)\b/i.test(sqlNoComments),
++      'Baseline SQL: no DROP statements')
++    assert(!/\bDELETE\s+FROM\b/i.test(sqlNoComments),
++      'Baseline SQL: no DELETE FROM statements')
++    assert(!/\bTRUNCATE\b/i.test(sqlNoComments),
++      'Baseline SQL: no TRUNCATE statements')
++    // The baseline's ALTER TABLE statements are FK-constraint additions only —
++    // none of them may redefine a column as NOT NULL.
+     const alterLines = migrationSql.split('\n').filter(l => l.trim().startsWith('ALTER TABLE'))
+     const hasNotNull = alterLines.some(l => l.toUpperCase().includes('NOT NULL'))
+     assert(!hasNotNull,
+-      'Migration SQL: ALTER TABLE statements do not contain NOT NULL')
++      'Baseline SQL: ALTER TABLE statements do not contain NOT NULL')
+   }
+ 
+   // ═══════════════════════════════════════════════════════════════════════
