@@ -8,7 +8,7 @@ import { formatCurrency, formatDate } from '@/lib/utils'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Plus, Receipt, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
+import { Card, IOSCard } from '@/components/ui/card'
 import { EmptyState, LoadingState } from '@/components/shared/states'
 import { useEffect, useMemo, useState } from 'react'
 import { InvoiceForm } from './billing/invoice-form'
@@ -122,30 +122,30 @@ export function BillingView() {
     <div className="space-y-4">
       {/* Stats */}
       <div className="grid grid-cols-3 gap-2">
-        <div className="p-3 rounded-2xl bg-card border border-border text-center">
+        <IOSCard className="p-3 text-center">
           <p className="text-[11px] text-muted-foreground">Total Billed</p>
           <p className="text-sm font-bold tabular">{formatCurrency(stats.total, currency)}</p>
-        </div>
-        <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-transparent text-center">
+        </IOSCard>
+        <IOSCard className="p-3 text-center bg-emerald-50 dark:bg-emerald-950/30 border-transparent">
           <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Collected</p>
           <p className="text-sm font-bold tabular text-emerald-700 dark:text-emerald-300">{formatCurrency(stats.paid, currency)}</p>
-        </div>
+        </IOSCard>
         {/* §1: Fix negative outstanding — show Advance in green when Collected > Billed */}
         {stats.due > 0 ? (
-          <div className="p-3 rounded-2xl bg-red-50 dark:bg-red-950/30 border border-transparent text-center">
+          <IOSCard className="p-3 text-center bg-red-50 dark:bg-red-950/30 border-transparent">
             <p className="text-[11px] text-red-700 dark:text-red-300">Outstanding</p>
             <p className="text-sm font-bold tabular text-red-700 dark:text-red-300">{formatCurrency(stats.due, currency)}</p>
-          </div>
+          </IOSCard>
         ) : stats.due < 0 ? (
-          <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-transparent text-center">
+          <IOSCard className="p-3 text-center bg-emerald-50 dark:bg-emerald-950/30 border-transparent">
             <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Advance / Overpaid</p>
             <p className="text-sm font-bold tabular text-emerald-700 dark:text-emerald-300">{formatCurrency(Math.abs(stats.due), currency)}</p>
-          </div>
+          </IOSCard>
         ) : (
-          <div className="p-3 rounded-2xl bg-card border border-border text-center">
+          <IOSCard className="p-3 text-center">
             <p className="text-[11px] text-muted-foreground">Outstanding</p>
             <p className="text-sm font-bold tabular text-muted-foreground">₹0</p>
-          </div>
+          </IOSCard>
         )}
       </div>
 
@@ -164,19 +164,17 @@ export function BillingView() {
       </div>
 
       {/* Status filter tabs with live counts (PRD Part 16 §1) */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
+      <div className="ios-segmented" role="radiogroup" aria-label={t('bill.statusFilter')}>
         {FILTER_TABS.map((f) => (
           <button
             key={f.id}
             onClick={() => setStatusFilter(f.id)}
-            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium transition-all min-h-[36px] flex items-center gap-1.5 ${
-              statusFilter === f.id ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-            }`}
+            role="radio"
+            aria-checked={statusFilter === f.id}
+            className={`ios-segmented-btn ${statusFilter === f.id ? 'data-[active]="true"' : ''}`}
           >
             {f.label}
-            <span className={`px-1.5 py-0.5 rounded-full text-[9px] ${
-              statusFilter === f.id ? 'bg-primary-foreground/20' : 'bg-background'
-            }`}>{f.count}</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[9px] ${statusFilter === f.id ? 'bg-primary-foreground/20' : 'bg-background'}`}>{f.count}</span>
           </button>
         ))}
       </div>
@@ -188,17 +186,17 @@ export function BillingView() {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Search by name or bill no…"
-          className="h-11"
+          className="ios-input h-11"
         />
       )}
 
       {/* Hold tab content */}
       {statusFilter === 'hold' ? (
-        <Card className="p-5 text-center">
+        <IOSCard className="p-5 text-center">
           <p className="text-sm text-muted-foreground">
             Held bills appear as tabs above. Tap a tab with a yellow dot to resume drafting.
           </p>
-        </Card>
+        </IOSCard>
       ) : (
         <>
           {/* Invoice list */}
@@ -296,7 +294,7 @@ function GroupedInvoiceList({ invoices, currency }: { invoices: Invoice[]; curre
                     transition={{ delay: Math.min(idx * 0.02, 0.4) }}
                     layout
                   >
-                    <Card className="p-3.5 hover:shadow-md transition-shadow">
+                    <IOSCard className="p-3.5 hover:shadow-md transition-shadow">
                       <button
                         onClick={() => {
                           useAppStore.getState().setSelectedInvoiceId(inv.id)
@@ -328,7 +326,7 @@ function GroupedInvoiceList({ invoices, currency }: { invoices: Invoice[]; curre
                           )}
                         </div>
                       </button>
-                    </Card>
+                    </IOSCard>
                   </motion.div>
                 )
               })}

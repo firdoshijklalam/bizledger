@@ -16,7 +16,7 @@ import {
   Users, BadgePercent, Layers, Share2, ArrowLeft, Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
+import { Card, IOSCard } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { EmptyState } from '@/components/shared/states'
 import { toast } from 'sonner'
@@ -1329,7 +1329,7 @@ export function SalePadView() {
       <div className="flex items-center gap-2">
         <button
           onClick={() => setShowCustPicker(true)}
-          className="flex-1 h-11 px-3 rounded-xl border border-dashed border-border bg-card flex items-center gap-2 text-sm hover:bg-muted transition-colors"
+          className="flex-1 h-11 px-3 rounded-xl border border-dashed border-border bg-card flex items-center gap-2 text-sm hover:bg-muted transition-colors ios-input"
         >
           {customer ? (
             <>
@@ -1346,7 +1346,7 @@ export function SalePadView() {
         </button>
         <button
           onClick={() => setShowPartyForm(true)}
-          className="w-11 h-11 rounded-xl bg-primary text-primary-foreground flex items-center justify-center shrink-0 hover:bg-primary/90 transition-colors"
+          className="w-11 h-11 rounded-xl bg-primary text-primary-foreground flex items-center justify-center shrink-0 hover:bg-primary/90 transition-colors tactile"
           aria-label={t('sale.newCustomer')}
           title={t('sale.newCustomerReg')}
         >
@@ -1586,14 +1586,14 @@ export function SalePadView() {
       </div>
 
       {/* Category slider */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
+      <div className="ios-segmented" role="radiogroup" aria-label={t('sale.category')}>
         {categories.map((cat) => (
           <button
             key={cat}
+            role="radio"
+            aria-checked={activeCategory === cat}
             onClick={() => setActiveCategory(cat)}
-            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium transition-all min-h-[36px] ${
-              activeCategory === cat ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-            }`}
+            className={`ios-segmented-btn ${activeCategory === cat ? 'data-[active]="true"' : ''}`}
           >
             {cat}
           </button>
@@ -1602,14 +1602,14 @@ export function SalePadView() {
 
       {/* §2: Sub-category slider — dynamically loaded based on selected main category */}
       {subCategories.length > 1 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1">
+        <div className="ios-segmented" role="radiogroup" aria-label={t('sale.subCategory')}>
           {subCategories.map((subCat) => (
             <button
               key={subCat}
+              role="radio"
+              aria-checked={effectiveSubCategory === subCat}
               onClick={() => setActiveSubCategorySafe(subCat)}
-              className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all min-h-[30px] ${
-                effectiveSubCategory === subCat ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'
-              }`}
+              className={`ios-segmented-btn ${effectiveSubCategory === subCat ? 'data-[active]="true"' : ''}`}
             >
               {subCat}
             </button>
@@ -1725,7 +1725,7 @@ export function SalePadView() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
-            className="rounded-2xl bg-card border border-border p-4 shadow-lg"
+            className="ios-card shadow-lg"
           >
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold flex items-center gap-1.5">

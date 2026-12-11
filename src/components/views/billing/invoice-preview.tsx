@@ -420,34 +420,34 @@ export function InvoicePreview({ invoiceId }: { invoiceId: string }) {
         </div>
 
         {/* Items table — §3: hardcoded colors */}
-        <div className="px-5 py-3" style={{ color: '#000000' }}>
-          <table className="w-full text-sm">
+        <div className="px-5 py-3 print-table" style={{ color: '#000000' }}>
+          <table className="w-full text-sm" style={{ borderCollapse: 'collapse', width: '100%' }}>
             <thead>
-              <tr className="text-[10px] uppercase border-b border-gray-200" style={{ color: '#6B7280' }}>
-                <th className="text-center py-2 font-medium w-8">S.No</th>
-                <th className="text-left py-2 font-medium">Item</th>
-                <th className="text-center py-2 font-medium">HSN</th>
-                <th className="text-right py-2 font-medium">Qty</th>
-                <th className="text-right py-2 font-medium">Price</th>
-                <th className="text-right py-2 font-medium">Total</th>
+              <tr style={{ borderBottom: '1px solid #d1d5db', color: '#6B7280' }}>
+                <th style={{ textAlign: 'center', padding: '8px 4px', fontSize: '10px', fontWeight: '500', width: '32px' }}>S.No</th>
+                <th style={{ textAlign: 'left', padding: '8px 4px', fontSize: '10px', fontWeight: '500' }}>Item</th>
+                <th style={{ textAlign: 'center', padding: '8px 4px', fontSize: '10px', fontWeight: '500', width: '48px' }}>HSN</th>
+                <th style={{ textAlign: 'right', padding: '8px 4px', fontSize: '10px', fontWeight: '500', width: '48px' }}>Qty</th>
+                <th style={{ textAlign: 'right', padding: '8px 4px', fontSize: '10px', fontWeight: '500', width: '72px' }}>Price</th>
+                <th style={{ textAlign: 'right', padding: '8px 4px', fontSize: '10px', fontWeight: '500', width: '80px' }}>Total</th>
               </tr>
             </thead>
             <tbody>
               {safeItems.map((it, i) => (
-                <tr key={it.id} style={i % 2 === 1 ? { backgroundColor: '#F3F4F6' } : {}}>
-                  <td className="py-2.5 text-center text-[11px] tabular" style={{ color: '#6B7280' }}>{i + 1}</td>
-                  <td className="py-2.5 text-left" style={{ color: '#000000' }}>{it.name}</td>
-                  <td className="py-2.5 text-center text-[11px] tabular" style={{ color: '#6B7280' }}>{(it as any).hsnCode || (it as any).hsn || '—'}</td>
-                  <td className="py-2.5 text-right tabular" style={{ color: '#000000' }}>{it.quantity}</td>
-                  <td className="py-2.5 text-right tabular" style={{ color: '#000000' }}>{formatCurrency(it.unitPrice, currency)}</td>
-                  <td className="py-2.5 text-right tabular font-medium" style={{ color: '#000000' }}>{formatCurrency(it.total, currency)}</td>
+                <tr key={it.id} style={{ backgroundColor: i % 2 === 1 ? '#f3f4f6' : 'transparent' }}>
+                  <td style={{ textAlign: 'center', padding: '6px 4px', fontSize: '10px', color: '#6B7280' }}>{i + 1}</td>
+                  <td style={{ textAlign: 'left', padding: '6px 4px', fontSize: '11px', color: '#000' }}>{it.name}</td>
+                  <td style={{ textAlign: 'center', padding: '6px 4px', fontSize: '10px', color: '#6B7280' }}>{(it as any).hsnCode || (it as any).hsn || '—'}</td>
+                  <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', color: '#000' }}>{it.quantity}</td>
+                  <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', color: '#000' }}>{formatCurrency(it.unitPrice, currency)}</td>
+                  <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', fontWeight: '600', color: '#000' }}>{formatCurrency(it.total, currency)}</td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
-              <tr className="border-t border-gray-200">
-                <td colSpan={3} className="py-2 text-right text-[11px] font-medium" style={{ color: '#6B7280' }}>Total Qty:</td>
-                <td className="py-2 text-right text-[11px] font-bold tabular" style={{ color: '#000000' }}>{totalQty}</td>
+              <tr style={{ borderTop: '1px solid #d1d5db' }}>
+                <td colSpan={3} style={{ textAlign: 'right', padding: '8px 4px', fontSize: '11px', fontWeight: '500', color: '#6B7280' }}>Total Qty:</td>
+                <td style={{ textAlign: 'right', padding: '8px 4px', fontSize: '11px', fontWeight: '700', color: '#000' }}>{totalQty}</td>
                 <td colSpan={2}></td>
               </tr>
             </tfoot>

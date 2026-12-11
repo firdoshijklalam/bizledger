@@ -9,7 +9,7 @@ import { toNumber } from '@/lib/numeric'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Package, Plus, AlertTriangle, Search, Trash2, Tag, TrendingUp, X, Star } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
+import { Card, IOSCard } from '@/components/ui/card'
 import { EmptyState, LoadingState } from '@/components/shared/states'
 import { useEffect, useMemo, useState } from 'react'
 import { ProductForm } from './inventory/product-form'
@@ -219,18 +219,18 @@ export function InventoryView() {
     <div className="space-y-4">
       {/* Stats */}
       <div className="grid grid-cols-3 gap-2">
-        <div className="p-3 rounded-2xl bg-card border border-border text-center">
+        <IOSCard className="p-3 text-center">
           <p className="text-[11px] text-muted-foreground">{t('inv.allProducts')}</p>
           <p className="text-lg font-bold tabular">{stats.total}</p>
-        </div>
-        <div className="p-3 rounded-2xl bg-orange-50 dark:bg-orange-950/30 border border-transparent text-center">
+        </IOSCard>
+        <IOSCard className="p-3 text-center bg-orange-50 dark:bg-orange-950/30 border-transparent">
           <p className="text-[11px] text-orange-700 dark:text-orange-300">{t('inv.lowStock')}</p>
           <p className="text-lg font-bold tabular text-orange-700 dark:text-orange-300">{stats.lowStock}</p>
-        </div>
-        <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-transparent text-center">
+        </IOSCard>
+        <IOSCard className="p-3 text-center bg-emerald-50 dark:bg-emerald-950/30 border-transparent">
           <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Stock Value</p>
           <p className="text-sm font-bold tabular text-emerald-700 dark:text-emerald-300">{formatCurrency(stats.value, currency)}</p>
-        </div>
+        </IOSCard>
       </div>
 
       {/* Add Product button — at top (PRD Part 2 §3) */}
@@ -244,18 +244,18 @@ export function InventoryView() {
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         placeholder={t('common.search') + ' products…'}
-        className="h-11"
+        className="ios-input h-11"
       />
 
       {/* Filter pills */}
-      <div className="flex items-center gap-2">
+      <div className="ios-segmented" role="radiogroup" aria-label={t('inv.filter')}>
         {(['all', 'low-stock'] as const).map((f) => (
           <button
             key={f}
+            role="radio"
+            aria-checked={inventoryFilter === f}
             onClick={() => setInventoryFilter(f)}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all min-h-[36px] ${
-              inventoryFilter === f ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-            }`}
+            className={`ios-segmented-btn ${inventoryFilter === f ? 'data-[active]="true"' : ''}`}
           >
             {f === 'all' ? t('inv.allProducts') : t('inv.lowStock')}
           </button>
@@ -283,14 +283,14 @@ export function InventoryView() {
 
       {/* Category filter chips (PRD Part 18 §1) */}
       {categories.length > 1 && (
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
+        <div className="ios-segmented" role="radiogroup" aria-label={t('inv.category')}>
           {categories.map((cat) => (
             <button
               key={cat}
+              role="radio"
+              aria-checked={activeCategory === cat}
               onClick={() => setActiveCategory(cat)}
-              className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium transition-all min-h-[36px] ${
-                activeCategory === cat ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-              }`}
+              className={`ios-segmented-btn ${activeCategory === cat ? 'data-[active]="true"' : ''}`}
             >
               {cat}
             </button>
@@ -338,7 +338,7 @@ export function InventoryView() {
                     onClick={() => setSelectedProductId(p.id)}
                     className="w-full text-left"
                   >
-                    <Card className={`p-3.5 ${isLow ? 'border-orange-300 dark:border-orange-800' : ''} hover:shadow-md transition-shadow`}>
+                    <IOSCard className={`p-3.5 ${isLow ? 'border-orange-300 dark:border-orange-800' : ''} hover:shadow-md transition-shadow`}>
                       <div className="flex items-start gap-3">
                         <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
                           isLow ? 'bg-orange-100 dark:bg-orange-900/30' : 'bg-amber-100 dark:bg-amber-900/30'
@@ -417,7 +417,7 @@ export function InventoryView() {
                           </div>
                         </div>
                       </div>
-                    </Card>
+                    </IOSCard>
                   </button>
                 </motion.div>
               )

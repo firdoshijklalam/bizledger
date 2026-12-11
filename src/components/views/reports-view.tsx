@@ -13,7 +13,7 @@ import {
   Megaphone, Medal, ShoppingCart, Gift, Bell, Ban, ChevronDown, ChevronUp,
   X, Heart, Star,
 } from 'lucide-react'
-import { Card } from '@/components/ui/card'
+import { Card, IOSCard } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { LoadingState, ErrorState } from '@/components/shared/states'
@@ -454,16 +454,16 @@ export function ReportsView() {
   return (
     <div className="space-y-4">
       {/* Report selector */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
+      <div className="ios-segmented" role="radiogroup" aria-label={t('rep.selectReport')}>
         {REPORTS.map((r) => {
           const Icon = r.icon
           return (
             <button
               key={r.id}
+              role="radio"
+              aria-checked={activeReport === r.id}
               onClick={() => setActiveReport(r.id as any)}
-              className={`shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-all min-h-[40px] ${
-                activeReport === r.id ? 'bg-primary text-primary-foreground shadow-sm' : 'bg-muted text-muted-foreground'
-              }`}
+              className={`ios-segmented-btn ${activeReport === r.id ? 'data-[active]="true"' : ''}`}
             >
               <Icon className="w-3.5 h-3.5" /> {r.label}
             </button>
@@ -471,17 +471,15 @@ export function ReportsView() {
         })}
       </div>
 
-      {/* §EXPORT-BUTTONS: Only 2 buttons — "Export CSV" (contextual per-report CSV download)
-          and "Print" (browser print-to-PDF). The old "Download PDF" button was removed
-          because it was a duplicate of Print (both called window.print()).
-          §FEEDBACK-TAB: hidden here for the feedback tab — FeedbackAnalytics
-          renders its own export row because it owns the analytics fetch
-          (different data source from /api/reports; buildFeedbackCsv consumes
-          the analytics payload directly). */}
+      {/* §EXPORT-BUTTONS: "Export CSV" (contextual per-report CSV download)
+          and "Print" (browser print-to-PDF). */}
       {activeReport !== 'feedback' && (
-        <div className="grid grid-cols-2 gap-2 action-buttons">
+        <div className="grid grid-cols-3 gap-2 action-buttons">
           <Button variant="outline" onClick={() => exportExcel(REPORTS.find((r) => r.id === activeReport)!.label)} className="h-11 flex-col text-xs">
             <FileSpreadsheet className="w-4 h-4 mb-0.5" /> {t('rep.exportExcel')}
+          </Button>
+          <Button variant="outline" onClick={() => exportExcel(REPORTS.find((r) => r.id === activeReport)!.label)} className="h-11 flex-col text-xs">
+            <FileSpreadsheet className="w-4 h-4 mb-0.5" /> {t('rep.exportCsv')}
           </Button>
           <Button variant="outline" onClick={() => window.print()} className="h-11 flex-col text-xs">
             <Printer className="w-4 h-4 mb-0.5" /> {t('rep.print')}
@@ -602,7 +600,7 @@ export function ReportsView() {
               </div>
             )}
 
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-4">{t('rep.pl')}</h3>
               <div className="space-y-2.5">
                 {/* §ACCOUNTING FLOW:
@@ -676,10 +674,10 @@ export function ReportsView() {
                   <Row icon={IndianRupee} label="GST Collected (liability)" value={formatCurrency(data.profitLoss.gst, currency)} color="text-amber-600" />
                 </div>
               </div>
-            </Card>
+            </IOSCard>
 
             {/* Revenue vs Expense bar chart (red highlight for net loss) */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-3">Revenue vs Expense</h3>
               <div className="h-48">
                 <ResponsiveContainer width="100%" height="100%">
@@ -696,11 +694,11 @@ export function ReportsView() {
               {data.profitLoss.netProfit < 0 && (
                 <p className="text-xs text-red-600 font-medium text-center mt-2">⚠ Net Loss — expenses exceed revenue</p>
               )}
-            </Card>
+            </IOSCard>
 
             {/* Expense Breakdown pie chart */}
             {expenseBreakdown.length > 0 && (
-              <Card className="p-5">
+              <IOSCard className="p-5">
                 <h3 className="text-sm font-semibold mb-3">Expense Breakdown</h3>
                 {/* §PIE-FIX: Removed inline `label` prop (drew text ON the pie
                     slices → overlapped/clipped behind the chart graphic).
@@ -731,12 +729,12 @@ export function ReportsView() {
                     )
                   })}
                 </div>
-              </Card>
+              </IOSCard>
             )}
 
             {/* Top Category leaderboard with medals (PRD Part 19 §1) */}
             {categoryLeaderboard.length > 0 && (
-              <Card className="p-5">
+              <IOSCard className="p-5">
                 <h3 className="text-sm font-semibold mb-3 flex items-center gap-1.5">
                   <Medal className="w-4 h-4 text-amber-600" /> Top Categories
                 </h3>
@@ -755,7 +753,7 @@ export function ReportsView() {
                     )
                   })}
                 </div>
-              </Card>
+              </IOSCard>
             )}
           </>
         )}
@@ -788,7 +786,7 @@ export function ReportsView() {
               </div>
             )}
 
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <div className="text-center py-2 mb-4">
                 <p className="text-xs text-muted-foreground">Total GST Collected</p>
                 <p className="text-3xl font-bold tabular text-amber-600">{formatCurrency(data.gst.totalGst, currency)}</p>
@@ -838,12 +836,12 @@ export function ReportsView() {
                   ))}
                 </div>
               )}
-            </Card>
+            </IOSCard>
           </>
         )}
 
         {activeReport === 'party' && (
-          <Card className="p-5">
+          <IOSCard className="p-5">
             {/* Summary cards (PRD Part 19 §3) */}
             <div className="grid grid-cols-2 gap-2 mb-4">
               <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30">
@@ -944,22 +942,22 @@ export function ReportsView() {
                 )
               })}
             </div>
-          </Card>
+          </IOSCard>
         )}
 
         {activeReport === 'outstanding' && (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
-              <Card className="p-4 bg-emerald-50 dark:bg-emerald-950/30 border-transparent">
+              <IOSCard className="p-4 bg-emerald-50 dark:bg-emerald-950/30 border-transparent">
                 <p className="text-xs text-emerald-700 dark:text-emerald-300">{t('rep.totalReceivable')}</p>
                 <p className="text-xl font-bold tabular text-emerald-700 dark:text-emerald-300">{formatCurrency(data.outstanding.totalReceivable, currency)}</p>
                 <p className="text-[10px] text-muted-foreground mt-1">{data.outstanding.receivables.length} parties</p>
-              </Card>
-              <Card className="p-4 bg-red-50 dark:bg-red-950/30 border-transparent">
+              </IOSCard>
+              <IOSCard className="p-4 bg-red-50 dark:bg-red-950/30 border-transparent">
                 <p className="text-xs text-red-700 dark:text-red-300">{t('rep.totalPayable')}</p>
                 <p className="text-xl font-bold tabular text-red-700 dark:text-red-300">{formatCurrency(data.outstanding.totalPayable, currency)}</p>
                 <p className="text-[10px] text-muted-foreground mt-1">{data.outstanding.payables.length} suppliers</p>
-              </Card>
+              </IOSCard>
             </div>
 
             {/* Dual-tab (PRD Part 19 §4) */}
@@ -996,7 +994,7 @@ export function ReportsView() {
               </div>
             )}
 
-            <Card className="p-5">
+            <IOSCard className="p-5">
               {outstandingTab === 'receivables' ? (
                 <>
                   <h3 className="text-sm font-semibold mb-3">
@@ -1075,12 +1073,12 @@ export function ReportsView() {
                   </div>
                 </>
               )}
-            </Card>
+            </IOSCard>
           </div>
         )}
 
         {activeReport === 'stock' && (
-          <Card className="p-5">
+          <IOSCard className="p-5">
             {/* Movement filter (PRD Part 19 §5) */}
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-1 px-1 mb-3">
               {([
@@ -1153,11 +1151,11 @@ export function ReportsView() {
                 </div>
               ))}
             </div>
-          </Card>
+          </IOSCard>
         )}
 
         {activeReport === 'grade' && (
-          <Card className="p-5">
+          <IOSCard className="p-5">
             <h3 className="text-sm font-semibold mb-4">{t('rep.gradeDist')}</h3>
             <div className="h-56">
               <ResponsiveContainer width="100%" height="100%">
@@ -1263,7 +1261,7 @@ export function ReportsView() {
                 )
               })}
             </div>
-          </Card>
+          </IOSCard>
         )}
 
         {/* §FEEDBACK-ANALYTICS-TAB: business-wide product feedback analytics.
