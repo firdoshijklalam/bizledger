@@ -13,7 +13,7 @@ import {
   Store, MapPin, Navigation, Star, TrendingUp, ShoppingCart, Crown, ExternalLink,
   Smartphone, Radio, Globe, Server, Ban, Cloud, User, Volume2, LogOut, Loader2, Gift, Clock, MessageSquare,
 } from 'lucide-react'
-import { Card } from '@/components/ui/card'
+import { IOSCard } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -297,12 +297,8 @@ export function SettingsView() {
 
   return (
     <div className="space-y-4">
-      {/* Tabs */}
-      {/* §SETTINGS-TABS-STYLE: active tab is a tinted pill (bg-primary/10 +
-          ring + icon emphasis) instead of a solid fill — softer, consistent
-          with the Reports tab strip and the bottom-nav active-pill language;
-          role=tab/tablist semantics for screen readers. */}
-      <div role="tablist" aria-label="Settings sections" className="flex items-center gap-1.5 overflow-x-auto no-scrollbar -mx-1 px-1 pb-0.5">
+      {/* Tabs — ios-segmented */}
+      <div role="tablist" aria-label="Settings sections" className="ios-segmented overflow-x-auto">
         {TABS.map((tb) => {
           const Icon = tb.icon
           const isActive = tab === tb.id
@@ -312,11 +308,7 @@ export function SettingsView() {
               role="tab"
               aria-selected={isActive}
               onClick={() => setTab(tb.id)}
-              className={`shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-all min-h-[40px] ring-1 ${
-                isActive
-                  ? 'bg-primary/10 text-primary ring-primary/25 shadow-sm'
-                  : 'bg-muted/60 text-muted-foreground ring-transparent hover:bg-muted'
-              }`}
+              className="ios-segmented-btn flex items-center gap-1.5 px-3 py-2 text-xs font-medium shrink-0"
             >
               <Icon className={`w-3.5 h-3.5 transition-transform ${isActive ? 'scale-110' : 'scale-100 opacity-70'}`} /> {t(tb.labelKey)}
             </button>
@@ -326,7 +318,7 @@ export function SettingsView() {
 
       <motion.div key={tab} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="space-y-4">
         {tab === 'profile' && (
-          <Card className="p-5 space-y-4">
+          <IOSCard className="p-5 space-y-4">
             <div className="flex items-center gap-3 mb-2">
               <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-primary to-emerald-700 flex items-center justify-center text-white">
                 <Building2 className="w-6 h-6" />
@@ -476,11 +468,11 @@ export function SettingsView() {
             {!isFormValid && (
               <p className="text-[10px] text-red-600 text-center">{t('set.validationError')}</p>
             )}
-          </Card>
+          </IOSCard>
         )}
 
         {tab === 'preferences' && (
-          <Card className="p-5 space-y-5">
+          <IOSCard className="p-5 space-y-5">
             {/* Dark mode */}
             <ToggleRow
               icon={theme === 'dark' ? Moon : Sun}
@@ -566,7 +558,7 @@ export function SettingsView() {
               </div>
             </div>
 
-            {/* Date format */}
+            {/* Date format — ios-segmented */}
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <span className="w-9 h-9 rounded-xl bg-muted flex items-center justify-center">
@@ -574,15 +566,19 @@ export function SettingsView() {
                 </span>
                 <p className="text-sm font-medium">{t('set.dateFormat')}</p>
               </div>
-              <select
-                value={prefs.dateFormat}
-                onChange={(e) => setPrefs({ ...prefs, dateFormat: e.target.value })}
-                className="h-10 rounded-lg bg-muted px-3 text-xs border-0 outline-none"
-              >
-                <option value="DD/MM/YYYY">DD/MM/YYYY</option>
-                <option value="MM/DD/YYYY">MM/DD/YYYY</option>
-                <option value="YYYY-MM-DD">YYYY-MM-DD</option>
-              </select>
+              <div role="radiogroup" aria-label={t('set.dateFormat')} className="ios-segmented">
+                {(['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    role="radio"
+                    aria-checked={prefs.dateFormat === fmt}
+                    onClick={() => setPrefs({ ...prefs, dateFormat: fmt })}
+                    className="ios-segmented-btn px-3 py-1.5 text-[10px] font-medium"
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Invoice prefix */}
@@ -751,7 +747,7 @@ export function SettingsView() {
             <Button onClick={savePrefs} className="w-full h-11">
               <Save className="w-4 h-4 mr-1.5" /> {t('set.save')}
             </Button>
-          </Card>
+          </IOSCard>
         )}
 
         {/* §MESSAGE-TEMPLATES: per-business customizable customer messages */}
@@ -762,7 +758,7 @@ export function SettingsView() {
             {/* §FULL-BACKUP: Versioned JSON backup with all business entities.
                 Secrets (passwordHash, pinHash, tokenHash, fingerprintHash,
                 qrToken, paymentLandingToken) are stripped by an allow-list. */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-1">Full Backup</h3>
               <p className="text-[11px] text-muted-foreground mb-4">
                 Download a complete, versioned backup of your business data. Includes parties, products, invoices, transactions, categories, staff, and more. Secret fields are automatically stripped.
@@ -787,11 +783,11 @@ export function SettingsView() {
                   {userRole !== 'owner' && <span className="ml-auto text-[9px] text-muted-foreground">Owner only</span>}
                 </Button>
               </div>
-            </Card>
+            </IOSCard>
 
             {/* §RESTORE: Import a BizLedger-generated backup to restore business data.
                 This is SEPARATE from the external import system below. */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-1">Restore</h3>
               <p className="text-[11px] text-muted-foreground mb-4">
                 Restore from a BizLedger backup file (.json). Includes all entities, relationships, and balances.
@@ -805,11 +801,11 @@ export function SettingsView() {
                 <Upload className="w-4 h-4 mr-2" /> Import BizLedger Backup
                 {userRole !== 'owner' && <span className="ml-auto text-[9px] text-muted-foreground">Owner only</span>}
               </Button>
-            </Card>
+            </IOSCard>
 
             {/* §IMPORT-DATA: Import from other software (CSV/JSON → field mapping → preview → import).
                 This is the NEW external import system for migrating from other apps. */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-1">Import Data (from other software)</h3>
               <p className="text-[11px] text-muted-foreground mb-4">
                 Migrate customers, suppliers, products, or opening balances from CSV/JSON. Includes auto column detection, duplicate detection, and preview.
@@ -836,10 +832,10 @@ export function SettingsView() {
                   </Button>
                 ))}
               </div>
-            </Card>
+            </IOSCard>
 
             {/* §TOOLS: Templates + Import History */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-1">Tools</h3>
               <p className="text-[11px] text-muted-foreground mb-4">Download import templates with the correct columns and a sample row.</p>
               <div className="grid grid-cols-2 gap-2 mb-4">
@@ -867,10 +863,10 @@ export function SettingsView() {
               >
                 <Database className="w-3.5 h-3.5 mr-1.5" /> View Import History
               </Button>
-            </Card>
+            </IOSCard>
 
             {/* §CLOUD-BACKUP: Simulated — labeled "Coming Soon" so users know it's not functional yet. */}
-            <Card className="p-5 opacity-60">
+            <IOSCard className="p-5 opacity-60">
               <h3 className="text-sm font-semibold mb-1 flex items-center gap-2">
                 Cloud Backup
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">Coming Soon</span>
@@ -886,10 +882,10 @@ export function SettingsView() {
                   <span className="ml-auto text-[9px] text-muted-foreground">Coming Soon</span>
                 </Button>
               </div>
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 30 §1.2: Danger Zone with PIN guard */}
-            <Card className="p-5">
+            <IOSCard className="p-5">
               <h3 className="text-sm font-semibold mb-1 text-destructive flex items-center gap-1.5">
                 <Lock className="w-4 h-4" /> Danger Zone
               </h3>
@@ -903,7 +899,7 @@ export function SettingsView() {
                 <Trash2 className="w-4 h-4 mr-2" /> Reset Demo Data
                 {userRole !== 'owner' && <span className="ml-auto text-[9px] text-muted-foreground">Owner only</span>}
               </Button>
-            </Card>
+            </IOSCard>
           </div>
         )}
 
@@ -911,7 +907,7 @@ export function SettingsView() {
         {tab === 'marketplace' && (
           <div className="space-y-4">
             {/* Store Link & PWA */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Store className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Online Store & PWA</h3>
@@ -959,10 +955,10 @@ export function SettingsView() {
                 </div>
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
               </div>
-            </Card>
+            </IOSCard>
 
             {/* Delivery Radius & Geo-fence */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <MapPin className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Delivery Radius (Geo-fence)</h3>
@@ -971,28 +967,28 @@ export function SettingsView() {
                 Set the maximum delivery area. Customers outside this radius will see "Unserviceable Location" with AI recommendations.
               </p>
               <DeliveryRadiusControl />
-            </Card>
+            </IOSCard>
 
             {/* Monetization: SaaS Subscription */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Crown className="w-4 h-4 text-amber-600" />
                 <h3 className="text-sm font-semibold">SaaS Subscription</h3>
               </div>
               <SubscriptionControl />
-            </Card>
+            </IOSCard>
 
             {/* Monetization: Commission & Revenue Stats */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Revenue & Commission</h3>
               </div>
               <RevenueStats />
-            </Card>
+            </IOSCard>
 
             {/* Monetization: Sponsored Ads */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Star className="w-4 h-4 text-amber-600" />
                 <h3 className="text-sm font-semibold">Sponsored Ads (Featured Placement)</h3>
@@ -1001,10 +997,10 @@ export function SettingsView() {
                 Pay to appear at the top of "More Shops" listings in your area. Featured shops get a gold badge + priority placement.
               </p>
               <SponsoredAdsControl />
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 37 §1.1: Merchant Control Toggles */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Shield className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Merchant Control Toggles</h3>
@@ -1013,10 +1009,10 @@ export function SettingsView() {
                 Control your shop's online visibility and storage mode. Toggle off online sales to hide from the global catalog.
               </p>
               <MerchantToggles />
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 37 §1.2: Hybrid Dual-Storage */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Database className="w-4 h-4 text-purple-600" />
                 <h3 className="text-sm font-semibold">Hybrid Dual-Storage</h3>
@@ -1025,10 +1021,10 @@ export function SettingsView() {
                 Local Mode (Free): All data in SQLite, images compressed to 100-200KB. Cloud Sync Mode: Media pushed to Telegram as File IDs — zero cloud cost.
               </p>
               <StorageModeControl />
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 37 §3: Dual-Profile Switching */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Smartphone className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Dual-Profile Switching</h3>
@@ -1037,7 +1033,7 @@ export function SettingsView() {
                 Switch between Customer and Merchant mode. Same phone number, separate data isolation.
               </p>
               <DualProfileControl />
-            </Card>
+            </IOSCard>
           </div>
         )}
 
@@ -1045,7 +1041,7 @@ export function SettingsView() {
           <div className="space-y-4">
             {/* Voice & Input Settings moved to Preferences tab (PRD Part 29 §1) */}
 
-            <Card className="p-5 space-y-4">
+            <IOSCard className="p-5 space-y-4">
               <div className="flex items-center gap-3 mb-2">
                 <span className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900/30 flex items-center justify-center">
                   <Shield className="w-5 h-5 text-emerald-600" />
@@ -1137,16 +1133,18 @@ export function SettingsView() {
                 )}
                 {loggingOut ? 'Signing out…' : 'Sign Out'}
               </Button>
-            </Card>
+            </IOSCard>
 
-            {/* RBAC Roles — PRD Part 30 §2 */}
-            <Card className="p-5 space-y-3">
+            {/* RBAC Roles — PRD Part 30 §2 — ios-segmented */}
+            <IOSCard className="p-5 space-y-3">
               <h3 className="text-sm font-semibold">User Role (RBAC)</h3>
               <p className="text-[11px] text-muted-foreground">Control access level for this device</p>
-              <div className="grid grid-cols-3 gap-2">
+              <div role="radiogroup" aria-label="User Role" className="ios-segmented">
                 {(['owner', 'manager', 'sales'] as const).map((role) => (
                   <button
                     key={role}
+                    role="radio"
+                    aria-checked={userRole === role}
                     onClick={async () => {
                       // PRD Part 32 §1.1: Owner Mode Re-switching gate
                       // Only gate when switching TO owner from a non-owner role
@@ -1166,11 +1164,9 @@ export function SettingsView() {
                       await apiPut('/api/app-settings', { userRole: role })
                       toast.success(`Role set: ${role}`)
                     }}
-                    className={`p-3 rounded-xl text-xs font-medium transition-all ${
-                      role === userRole ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-                    }`}
+                    className="ios-segmented-btn flex items-center gap-1 px-3 py-2 text-xs font-medium"
                   >
-                    {role === 'owner' ? '👑 Owner' : role === 'manager' ? '👤 Manager' : '💼 Sales'}
+                    {role === 'owner' ? '👑' : role === 'manager' ? '👤' : '💼'} {role}
                   </button>
                 ))}
               </div>
@@ -1186,10 +1182,10 @@ export function SettingsView() {
                   <p className="text-[10px] text-red-600 font-medium">🔒 {t('set.role.salesDesc')}</p>
                 )}
               </div>
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 32 §1: Biometric Action Gates config */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Fingerprint className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-sm font-semibold">Biometric Action Gates</h3>
@@ -1246,10 +1242,10 @@ export function SettingsView() {
                   />
                 </div>
               </div>
-            </Card>
+            </IOSCard>
 
             {/* §REWARD-THRESHOLD: Customer Reward Threshold configuration */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Gift className="w-4 h-4 text-amber-600" />
                 <h3 className="text-sm font-semibold">Customer Reward Threshold</h3>
@@ -1308,13 +1304,13 @@ export function SettingsView() {
                   max={1000000}
                 />
               </div>
-            </Card>
+            </IOSCard>
 
             {/* §FEEDBACK-DELAY-HOURS: Product Feedback Delay configuration.
                 Mirrors the reward-threshold Card pattern exactly — same
                 layout, same server-sync fix (apiPut → response value
                 replaces local input → refetch + sync). Range 1-168 hours. */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Clock className="w-4 h-4 text-violet-600" />
                 <h3 className="text-sm font-semibold">Feedback Delay (hours)</h3>
@@ -1369,10 +1365,10 @@ export function SettingsView() {
                   max={168}
                 />
               </div>
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 32 §2 & §3: External Scanner + Defaulter Registry */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-2">
                 <Fingerprint className="w-4 h-4 text-purple-600" />
                 <h3 className="text-sm font-semibold">External Biometric & Merchant Mesh</h3>
@@ -1413,10 +1409,10 @@ export function SettingsView() {
                   />
                 </div>
               </div>
-            </Card>
+            </IOSCard>
 
             {/* PRD Part 34: Threat Matrix Security Dashboard */}
-            <Card className="p-5 space-y-3">
+            <IOSCard className="p-5 space-y-3">
               <div className="flex items-center gap-3 mb-2">
                 <span className="w-10 h-10 rounded-xl bg-red-100 dark:bg-red-900/30 flex items-center justify-center">
                   <Shield className="w-5 h-5 text-red-600" />
@@ -1427,7 +1423,7 @@ export function SettingsView() {
                 </div>
               </div>
               <ThreatMatrixInline />
-            </Card>
+            </IOSCard>
           </div>
         )}
       </motion.div>
@@ -1505,7 +1501,7 @@ function Field({ label, value, onChange }: { label: string; value: string; onCha
   return (
     <div className="space-y-1.5">
       <Label className="text-xs">{label}</Label>
-      <Input value={value} onChange={(e) => onChange(e.target.value)} className="h-11" />
+      <Input value={value} onChange={(e) => onChange(e.target.value)} className="ios-input h-11" />
     </div>
   )
 }
@@ -1770,7 +1766,7 @@ function SponsoredAdsControl() {
     <div className="space-y-2">
       <div className="space-y-1.5">
         <Label className="text-xs">Target Area</Label>
-        <Input value={area} onChange={(e) => setArea(e.target.value)} className="h-9 text-sm" placeholder="e.g. Howrah, Gariahat" />
+        <Input value={area} onChange={(e) => setArea(e.target.value)} className="ios-input h-9 text-sm" placeholder="e.g. Howrah, Gariahat" />
       </div>
       <div className="p-2.5 rounded-xl bg-amber-500/5 border border-amber-500/20">
         <p className="text-[11px] text-muted-foreground">
@@ -2085,7 +2081,7 @@ function DualProfileControl() {
       <div className="space-y-1.5">
         <Label className="text-xs">Phone Number</Label>
         <div className="flex gap-2">
-          <Input value={phone} onChange={(e) => setPhone(e.target.value)} className="h-9 text-sm" placeholder="+91 98300 12345" inputMode="tel" />
+          <Input value={phone} onChange={(e) => setPhone(e.target.value)} className="ios-input h-9 text-sm" placeholder="+91 98300 12345" inputMode="tel" />
           <Button onClick={checkProfile} variant="outline" size="sm" className="h-9">Check</Button>
         </div>
       </div>
@@ -2123,11 +2119,11 @@ function DualProfileControl() {
           <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Become a Seller</p>
           <div className="space-y-1.5">
             <Label className="text-xs">Shop Name</Label>
-            <Input value={sellerName} onChange={(e) => setSellerName(e.target.value)} className="h-9 text-sm" placeholder="My Shop" />
+            <Input value={sellerName} onChange={(e) => setSellerName(e.target.value)} className="ios-input h-9 text-sm" placeholder="My Shop" />
           </div>
           <div className="space-y-1.5">
             <Label className="text-xs">Master PIN (4-6 digits)</Label>
-            <Input value={pin} onChange={(e) => setPin(e.target.value)} className="h-9 text-sm" inputMode="numeric" placeholder="1234" />
+            <Input value={pin} onChange={(e) => setPin(e.target.value)} className="ios-input h-9 text-sm" inputMode="numeric" placeholder="1234" />
           </div>
           <div className="flex items-center justify-between p-2 rounded-lg bg-muted/30">
             <span className="text-[10px] font-medium">Biometric (Fingerprint)</span>

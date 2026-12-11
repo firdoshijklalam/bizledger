@@ -131,16 +131,14 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
         <div className="space-y-4 py-2">
           <div>
             <Label className="text-xs mb-1.5 block">{t('common.type')}</Label>
-            <div className="grid grid-cols-3 gap-2">
+            <div role="radiogroup" aria-label={t('common.type')} className="ios-segmented">
               {(['customer', 'supplier', 'both'] as PartyType[]).map((tp) => (
                 <button
                   key={tp}
+                  role="radio"
+                  aria-checked={type === tp}
                   onClick={() => setType(tp)}
-                  className={`px-3 py-2.5 rounded-xl text-xs font-medium transition-all min-h-[44px] ${
-                    type === tp
-                      ? 'bg-primary text-primary-foreground shadow-sm'
-                      : 'bg-muted text-muted-foreground hover:bg-accent'
-                  }`}
+                  className="ios-segmented-btn flex items-center justify-center px-3 py-2.5 text-xs font-medium min-h-[44px]"
                 >
                   {t(`common.${tp}`)}
                 </button>
@@ -152,7 +150,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
             <Label htmlFor="name" className="text-xs">{t('common.name')} *</Label>
             <div className="relative">
               <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-              <Input id="name" {...nameVoice} value={name} onChange={(e) => setName(e.target.value)} className="pl-9 h-11" placeholder="Amit Trading" />
+              <Input id="name" {...nameVoice} value={name} onChange={(e) => setName(e.target.value)} className="ios-input pl-9 h-11" placeholder="Amit Trading" />
             </div>
           </div>
 
@@ -160,7 +158,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
             <Label htmlFor="phone" className="text-xs">{t('set.phone')}</Label>
             <div className="relative">
               <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-              <Input id="phone" {...phoneVoice} value={phone} onChange={(e) => setPhone(e.target.value)} className="pl-9 h-11" placeholder="+91 98300 12345" inputMode="tel" />
+              <Input id="phone" {...phoneVoice} value={phone} onChange={(e) => setPhone(e.target.value)} className="ios-input pl-9 h-11" placeholder="+91 98300 12345" inputMode="tel" />
             </div>
           </div>
 
@@ -174,27 +172,36 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
               >
                 <div className="space-y-1.5">
                   <Label className="text-xs">Quality Grade</Label>
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {(['A', 'B', 'C', 'D', 'E'] as QualityGrade[]).map((g) => (
-                      <button
-                        key={g}
-                        onClick={() => setGrade(g)}
-                        className={`py-2.5 rounded-lg text-sm font-bold transition-all min-h-[44px] ${
-                          grade === g
-                            ? 'bg-primary text-primary-foreground shadow-sm'
-                            : 'bg-muted hover:bg-accent'
-                        }`}
-                      >
-                        {g}
-                      </button>
-                    ))}
+                  <div role="radiogroup" aria-label="Quality Grade" className="ios-segmented">
+                    {(['A', 'B', 'C', 'D', 'E'] as QualityGrade[]).map((g) => {
+                      const gradeColors: Record<string, { bg: string; color: string }> = {
+                        A: { bg: 'oklch(0.6 0.15 152 / 0.15)', color: 'oklch(0.6 0.15 152)' },
+                        B: { bg: 'oklch(0.6 0.1 180 / 0.15)', color: 'oklch(0.6 0.1 180)' },
+                        C: { bg: 'oklch(0.75 0.15 85 / 0.15)', color: 'oklch(0.75 0.15 85)' },
+                        D: { bg: 'oklch(0.7 0.15 45 / 0.15)', color: 'oklch(0.7 0.15 45)' },
+                        E: { bg: 'oklch(0.6 0.2 25 / 0.15)', color: 'oklch(0.6 0.2 25)' },
+                      }
+                      const colors = gradeColors[g] ?? gradeColors.B
+                      return (
+                        <button
+                          key={g}
+                          role="radio"
+                          aria-checked={grade === g}
+                          onClick={() => setGrade(g)}
+                          className="ios-segmented-btn flex items-center justify-center py-2.5 text-sm font-bold min-h-[44px]"
+                          style={grade === g ? { backgroundColor: colors.bg, color: colors.color } as React.CSSProperties : undefined}
+                        >
+                          {g}
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="credit" className="text-xs flex items-center gap-1">
                     <CreditCard className="w-3 h-3" /> Credit Limit (₹)
                   </Label>
-                  <Input id="credit" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} className="h-11" placeholder="50000" inputMode="numeric" />
+                  <Input id="credit" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} className="ios-input h-11" placeholder="50000" inputMode="numeric" />
                 </div>
               </motion.div>
             )}
@@ -209,7 +216,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
                 className="space-y-1.5 overflow-hidden"
               >
                 <Label htmlFor="gstin" className="text-xs">{t('set.gstin')}</Label>
-                <Input id="gstin" {...gstinVoice} value={gstin} onChange={(e) => setGstin(e.target.value)} className="h-11" placeholder="19ABCDE1234F1Z5" />
+                <Input id="gstin" {...gstinVoice} value={gstin} onChange={(e) => setGstin(e.target.value)} className="ios-input h-11" placeholder="19ABCDE1234F1Z5" />
               </motion.div>
             )}
           </AnimatePresence>
@@ -218,21 +225,21 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
             <div className="space-y-1.5">
               <Label className="text-xs">Opening Balance</Label>
               <div className="flex gap-2">
-                <Input value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} className="h-11 flex-1" inputMode="numeric" />
-                <div className="grid grid-cols-2 gap-1.5 w-40">
+                <Input value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} className="ios-input h-11 flex-1" inputMode="numeric" />
+                <div role="radiogroup" aria-label="Balance Type" className="ios-segmented flex-1 w-auto">
                   <button
+                    role="radio"
+                    aria-checked={balanceType === 'receivable'}
                     onClick={() => setBalanceType('receivable')}
-                    className={`px-2 py-2 rounded-xl text-xs font-medium min-h-[44px] ${
-                      balanceType === 'receivable' ? 'bg-emerald-500 text-white' : 'bg-muted'
-                    }`}
+                    className="ios-segmented-btn flex items-center justify-center px-2 py-2 text-xs font-medium min-h-[44px]"
                   >
                     {t('khata.receivables')}
                   </button>
                   <button
+                    role="radio"
+                    aria-checked={balanceType === 'payable'}
                     onClick={() => setBalanceType('payable')}
-                    className={`px-2 py-2 rounded-xl text-xs font-medium min-h-[44px] ${
-                      balanceType === 'payable' ? 'bg-red-500 text-white' : 'bg-muted'
-                    }`}
+                    className="ios-segmented-btn flex items-center justify-center px-2 py-2 text-xs font-medium min-h-[44px]"
                   >
                     {t('khata.payables')}
                   </button>
@@ -245,7 +252,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
             <Label htmlFor="address" className="text-xs">{t('set.address')}</Label>
             <div className="relative">
               <MapPin className="absolute left-3 top-3 w-4 h-4 text-muted-foreground" />
-              <Textarea id="address" {...addressVoice} value={address} onChange={(e) => setAddress(e.target.value)} className="pl-9 min-h-[60px]" placeholder="Address" />
+              <Textarea id="address" {...addressVoice} value={address} onChange={(e) => setAddress(e.target.value)} className="ios-input pl-9 min-h-[60px]" placeholder="Address" />
             </div>
           </div>
 
@@ -253,7 +260,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
             <Label htmlFor="notes" className="text-xs flex items-center gap-1">
               <FileText className="w-3 h-3" /> Internal Notes
             </Label>
-            <Textarea id="notes" {...notesVoice} value={notes} onChange={(e) => setNotes(e.target.value)} className="min-h-[50px]" placeholder="Notes about this party…" />
+            <Textarea id="notes" {...notesVoice} value={notes} onChange={(e) => setNotes(e.target.value)} className="ios-input min-h-[50px]" placeholder="Notes about this party…" />
           </div>
         </div>
 

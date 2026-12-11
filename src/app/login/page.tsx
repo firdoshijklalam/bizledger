@@ -95,8 +95,8 @@ export default function LoginPage() {
           <p className="text-sm text-white/60 mt-1">Digital Khata for Modern Business</p>
         </div>
 
-        {/* Login Card */}
-        <div className="bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4">
+        {/* Login Card — ios-glass (fixed non-scrolling surface) */}
+        <div className="ios-glass rounded-2xl border border-border shadow-2xl p-6 space-y-4">
           <h2 className="text-lg font-semibold text-center">Sign In</h2>
 
           <AnimatePresence>
@@ -124,7 +124,7 @@ export default function LoginPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="owner@bizledger.app"
-                  className="w-full h-11 pl-10 pr-3 rounded-xl border border-border bg-background text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
+                  className="ios-input w-full h-11 pl-10 pr-3"
                   required
                   autoComplete="email"
                   autoFocus
@@ -142,7 +142,7 @@ export default function LoginPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full h-11 pl-10 pr-10 rounded-xl border border-border bg-background text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
+                  className="ios-input w-full h-11 pl-10 pr-10"
                   required
                   autoComplete="current-password"
                 />
@@ -161,7 +161,7 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full h-11 rounded-xl bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+              className="w-full h-11 rounded-xl bg-primary text-primary-foreground font-medium text-sm hover:bg-primary/90 active:scale-[0.98] transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
               {loading ? (
                 <>

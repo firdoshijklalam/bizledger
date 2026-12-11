@@ -11,7 +11,7 @@ import {
   AlertTriangle, Plus, Minus, TrendingUp, ShoppingCart, Award, Sparkles, Loader2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
+import { IOSCard } from '@/components/ui/card'
 import { toast } from 'sonner'
 import { useState } from 'react'
 import {
@@ -186,31 +186,31 @@ export function ProductProfile({ productId }: { productId: string }) {
 
       {/* Highlights grid */}
       <div className="grid grid-cols-2 gap-3">
-        <Card className="p-4 text-center">
+        <IOSCard className="p-4 text-center">
           <Boxes className="w-5 h-5 text-primary mx-auto mb-1" />
           <p className="text-[10px] text-muted-foreground uppercase">Current Stock</p>
           <p className={`text-lg font-bold tabular ${isLow ? 'text-orange-600' : ''}`}>{product.stock}</p>
           <p className="text-[10px] text-muted-foreground">{product.unit}</p>
-        </Card>
-        <Card className="p-4 text-center">
+        </IOSCard>
+        <IOSCard className="p-4 text-center">
           <Tag className="w-5 h-5 text-primary mx-auto mb-1" />
           <p className="text-[10px] text-muted-foreground uppercase">Category</p>
           <p className="text-sm font-bold">{product.category || '—'}</p>
-        </Card>
-        <Card className="p-4 text-center">
+        </IOSCard>
+        <IOSCard className="p-4 text-center">
           <Package className="w-5 h-5 text-primary mx-auto mb-1" />
           <p className="text-[10px] text-muted-foreground uppercase">SKU</p>
           <p className="text-sm font-bold">{product.sku || '—'}</p>
-        </Card>
-        <Card className="p-4 text-center">
+        </IOSCard>
+        <IOSCard className="p-4 text-center">
           <TrendingUp className="w-5 h-5 text-primary mx-auto mb-1" />
           <p className="text-[10px] text-muted-foreground uppercase">GST Rate</p>
           <p className="text-sm font-bold tabular">{product.gstRate}%</p>
-        </Card>
+        </IOSCard>
       </div>
 
       {/* Price details */}
-      <Card className="p-4 space-y-2 text-sm">
+      <IOSCard className="p-4 space-y-2 text-sm">
         <div className="flex justify-between">
           <span className="text-muted-foreground">Purchase Price</span>
           <span className="tabular font-medium">{formatCurrency(product.purchasePrice, currency)}</span>
@@ -242,7 +242,7 @@ export function ProductProfile({ productId }: { productId: string }) {
             <span className="tabular font-medium text-primary">{(product as any).feedbackDelayHours}h <span className="text-[10px] text-muted-foreground font-normal">(override)</span></span>
           </div>
         )}
-      </Card>
+      </IOSCard>
 
       {/* §PRODUCT-FEEDBACK-CARD: per-product feedback summary (avg rating +
           response rate + recent reviews). Self-hiding when no records. */}
@@ -315,7 +315,7 @@ export function ProductProfile({ productId }: { productId: string }) {
                 <Input
                   value={restockQty}
                   onChange={(e) => setRestockQty(e.target.value)}
-                  className="h-11 flex-1 text-center text-lg font-bold tabular"
+                  className="ios-input h-11 flex-1 text-center text-lg font-bold tabular"
                   inputMode="numeric"
                   placeholder="0"
                   autoFocus
@@ -351,7 +351,7 @@ export function ProductProfile({ productId }: { productId: string }) {
               <Input
                 value={restockPrice}
                 onChange={(e) => setRestockPrice(e.target.value)}
-                className="h-11 tabular"
+                className="ios-input h-11 tabular"
                 inputMode="decimal"
                 placeholder={`current ${formatCurrency(product.purchasePrice, currency)}`}
                 aria-label="Purchase price per unit for the incoming stock"

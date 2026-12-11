@@ -15,6 +15,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { ShareSheet } from '@/components/shared/share-sheet'
 import { LoadingState, ErrorState } from '@/components/shared/states'
+import { IOSCard } from '@/components/ui/card'
 import { toast } from 'sonner'
 import { useState, useMemo, useRef, useCallback } from 'react'
 import { timeAgo, formatCurrency } from '@/lib/utils'
@@ -215,42 +216,53 @@ export function NotificationsView() {
         </div>
       </div>
 
-      {/* PRD Part 27 §3: Channel Preferences Panel */}
+      {/* PRD Part 27 §3: Channel Preferences Panel — ios-bottom-sheet */}
       <AnimatePresence>
         {showSettings && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            className="overflow-hidden"
-          >
-            <div className="p-4 rounded-2xl bg-card border border-border space-y-3">
-              <p className="text-xs font-semibold text-muted-foreground uppercase">{t('notif.channels')}</p>
-              {CHANNEL_LABELS.map((ch) => (
-                <div key={ch.key} className="flex items-center justify-between gap-3">
-                  <div>
-                    <p className="text-sm font-medium">{t(ch.labelKey)}</p>
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowSettings(false)}
+              className="ios-modal-overlay"
+            />
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', stiffness: 400, damping: 32 }}
+              className="ios-bottom-sheet"
+            >
+              <div className="ios-grabber" />
+              <div className="p-4 space-y-3">
+                <p className="text-xs font-semibold text-muted-foreground uppercase">{t('notif.channels')}</p>
+                {CHANNEL_LABELS.map((ch) => (
+                  <div key={ch.key} className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-medium">{t(ch.labelKey)}</p>
+                    </div>
+                    <Switch
+                      checked={channels[ch.key]}
+                      onCheckedChange={() => toggleChannel(ch.key)}
+                    />
                   </div>
-                  <Switch
-                    checked={channels[ch.key]}
-                    onCheckedChange={() => toggleChannel(ch.key)}
-                  />
-                </div>
-              ))}
-            </div>
-          </motion.div>
+                ))}
+              </div>
+            </motion.div>
+          </>
         )}
       </AnimatePresence>
 
-      {/* Filter chips */}
-      <div className="flex items-center gap-2">
+      {/* Filter chips — ios-segmented */}
+      <div role="radiogroup" aria-label="Notification filter" className="ios-segmented">
         {(['all', 'unread'] as const).map((f) => (
           <button
             key={f}
+            role="radio"
+            aria-checked={filter === f}
             onClick={() => setFilter(f)}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium min-h-[36px] ${
-              filter === f ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
-            }`}
+            className="ios-segmented-btn px-3 py-1.5 text-xs font-medium"
           >
             {f === 'all' ? 'All' : `Unread (${unreadTotal})`}
           </button>
@@ -300,10 +312,9 @@ export function NotificationsView() {
                       onTouchStart={(e) => handleTouchStart(e, n.id)}
                       onTouchMove={(e) => handleTouchMove(e, n.id)}
                       onTouchEnd={() => handleTouchEnd(n.id)}
-                      className={`p-4 rounded-2xl border transition-all ${
-                        n.isRead ? 'bg-card border-border' : 'bg-card border-primary/30 shadow-sm'
-                      } ${isSwiping ? 'touch-none' : 'cursor-pointer'}`}
+                      className="touch-none"
                     >
+                      <IOSCard className={`p-4 transition-all ${n.isRead ? 'bg-card' : 'bg-card border-primary/30 shadow-sm'}`}>
                       <div className="flex items-start gap-3" onClick={() => !isSwiping && handleAction(n)}>
                         <span className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${meta.bg}`}>
                           <Icon className={`w-5 h-5 ${meta.color}`} />
@@ -340,6 +351,7 @@ export function NotificationsView() {
                           </button>
                         </div>
                       )}
+                      </IOSCard>
                     </motion.div>
                   )
                 })}
