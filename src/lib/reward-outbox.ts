@@ -44,6 +44,11 @@ export const MAX_ATTEMPTS = 10
 // a crashed processor's row is reclaimed quickly.
 export const STALE_PROCESSING_THRESHOLD_MS = 5 * 60 * 1000 // 5 minutes
 
+// §STALE-LOCK-THRESHOLD: rows stuck in PROCESSING/LOCKED for more than this
+// are considered orphaned and reclaimed back to PENDING. 15 minutes provides
+// ample buffer for slow DB/network while preventing permanent stuck state.
+export const STALE_LOCK_THRESHOLD_MS = 15 * 60 * 1000 // 15 minutes
+
 // §BACKOFF-SCHEDULE: bounded, explicit. Index = attempts (0-based for the
 // NEXT attempt). After attempt N fails, wait BACKOFF_SCHEDULE[N] before the
 // next retry. The schedule is: 30s, 1m, 2m, 5m, 10m, 20m, 40m, 80m, 160m, 320m.
@@ -111,9 +116,18 @@ function generateClaimToken(): string {
 // §SAFETY: only rows whose processingStartedAt is OLD are reclaimed. A
 // healthy in-flight accrual (sub-second) never trips this. A crashed
 // processor's row is reclaimed after 5 minutes.
+//
+// §STALE-LOCK-RECOVERY: also reclaims rows stuck in PROCESSING for more than
+// STALE_LOCK_THRESHOLD_MS (15 minutes) — these are considered orphaned
+// (e.g., serverless cold-start timeout, platform kill) and are safely
+// reset to PENDING for the next drain cycle. Does NOT reset attempts.
+//
 // ════════════════════════════════════════════════════════════════════════
 export async function reclaimStaleProcessing(limit = PROCESS_LIMIT): Promise<number> {
   const cutoff = new Date(Date.now() - STALE_PROCESSING_THRESHOLD_MS)
+  const lockCutoff = new Date(Date.now() - STALE_LOCK_THRESHOLD_MS)
+  
+  // Reclaim standard stale processing (5 min threshold)
   const result = await db.rewardAccrualOutbox.updateMany({
     where: {
       status: 'PROCESSING',
@@ -128,12 +142,24 @@ export async function reclaimStaleProcessing(limit = PROCESS_LIMIT): Promise<num
       // it and try again. If it keeps crashing, attempts will accumulate on
       // actual accrual failures.
     },
-    // §NOTE: Prisma's updateMany does not support `take` directly in SQLite;
-    // the WHERE clause + index on (status, processingStartedAt) keeps this
-    // bounded. In production (PostgreSQL), a LIMIT would be ideal but is not
-    // strictly necessary — the stale set is small.
   })
-  return result.count
+  
+  // §STALE-LOCK-RECOVERY: reclaim rows stuck in PROCESSING for >15 minutes
+  // These are orphaned by platform kills / cold-start timeouts
+  const lockResult = await db.rewardAccrualOutbox.updateMany({
+    where: {
+      status: 'PROCESSING',
+      processingStartedAt: { lt: lockCutoff },
+    },
+    data: {
+      status: 'PENDING',
+      processingStartedAt: null,
+      claimToken: null,
+      // Preserve attempts and lastAttemptAt - this is recovery, not a failure
+    },
+  })
+  
+  return result.count + lockResult.count
 }
 
 // ════════════════════════════════════════════════════════════════════════

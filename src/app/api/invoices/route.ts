@@ -4,6 +4,7 @@ import { serializeDecimals } from '@/lib/decimal-serializer'
 import { createInvoice, InvoiceValidationError } from '@/lib/invoice-service'
 import { processOutboxRowForInvoice } from '@/lib/reward-outbox'
 import { processFeedbackOutboxRowForInvoice } from '@/lib/feedback-outbox'
+import { isNotificationChannelEnabled } from '@/lib/notification-channels'
 
 // §VERCEL-LIMIT: Allow up to 20s for invoice creation (stock validation + transaction with many items)
 export const maxDuration = 20
@@ -66,8 +67,7 @@ export async function GET(req: NextRequest) {
 // table has @@unique([businessId, invoiceId]). If a notification already
 // exists for this invoice, skip creation (idempotent retry).
 //
-// §CHANNEL-PREF: Reads from NotificationChannelPreference (normalized table).
-// Missing row → default enabled (true).
+// §CHANNEL-PREF: Uses isNotificationChannelEnabled helper (defaults to true).
 export async function createSaleNotification(
   businessId: string,
   invoice: { id: string; items?: any[]; party?: { name?: string }; grandTotal: any },
@@ -81,12 +81,8 @@ export async function createSaleNotification(
     })
 
     if (!existingNotif) {
-      // §CHANNEL-CHECK
-      const salesPref = await db.notificationChannelPreference.findUnique({
-        where: { businessId_key: { businessId, key: 'sales' } },
-        select: { enabled: true },
-      })
-      const salesEnabled = salesPref ? salesPref.enabled : true
+      // §CHANNEL-CHECK: Use centralized helper (defaults to enabled if no row)
+      const salesEnabled = await isNotificationChannelEnabled(businessId, 'sales')
 
       if (salesEnabled) {
         const itemCount = invoice.items?.length ?? 0

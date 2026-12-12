@@ -40,6 +40,11 @@ export const MAX_ATTEMPTS = 10
 
 export const STALE_PROCESSING_THRESHOLD_MS = 5 * 60 * 1000 // 5 minutes
 
+// §STALE-LOCK-THRESHOLD: rows stuck in PROCESSING/LOCKED for more than this
+// are considered orphaned and reclaimed back to PENDING. 15 minutes provides
+// ample buffer for slow DB/network while preventing permanent stuck state.
+export const STALE_LOCK_THRESHOLD_MS = 15 * 60 * 1000 // 15 minutes
+
 export const BACKOFF_SCHEDULE_MS = [
   30 * 1000,           // 30s  — after attempt 1 fails
   60 * 1000,           // 1m  — after attempt 2 fails
@@ -88,13 +93,22 @@ function generateClaimToken(): string {
   return `claim-${Date.now()}-${Math.random().toString(36).substring(2, 12)}`
 }
 
-// ════════════════════════════════════════════════════════════════════════
+// ═════════════════════════════════════════════════════════════════════════
 // §RECLAIM-STALE: a PROCESSING row older than STALE_PROCESSING_THRESHOLD_MS
 // is considered crashed. Reset it to PENDING (so the drain picks it up).
 // Does NOT reset attempts (reclaim is recovery, not a failure).
+//
+// §STALE-LOCK-RECOVERY: also reclaims rows stuck in PROCESSING for more than
+// STALE_LOCK_THRESHOLD_MS (15 minutes) — these are considered orphaned
+// (e.g., serverless cold-start timeout, platform kill) and are safely
+// reset to PENDING for the next drain cycle. Does NOT reset attempts.
+//
 // ════════════════════════════════════════════════════════════════════════
 export async function reclaimStaleProcessing(limit = PROCESS_LIMIT): Promise<number> {
   const cutoff = new Date(Date.now() - STALE_PROCESSING_THRESHOLD_MS)
+  const lockCutoff = new Date(Date.now() - STALE_LOCK_THRESHOLD_MS)
+  
+  // Reclaim standard stale processing (5 min threshold)
   const result = await db.feedbackOutbox.updateMany({
     where: {
       status: 'PROCESSING',
@@ -106,7 +120,23 @@ export async function reclaimStaleProcessing(limit = PROCESS_LIMIT): Promise<num
       claimToken: null,
     },
   })
-  return result.count
+  
+  // §STALE-LOCK-RECOVERY: reclaim rows stuck in PROCESSING for >15 minutes
+  // These are orphaned by platform kills / cold-start timeouts
+  const lockResult = await db.feedbackOutbox.updateMany({
+    where: {
+      status: 'PROCESSING',
+      processingStartedAt: { lt: lockCutoff },
+    },
+    data: {
+      status: 'PENDING',
+      processingStartedAt: null,
+      claimToken: null,
+      // Preserve attempts and lastAttemptAt - this is recovery, not a failure
+    },
+  })
+  
+  return result.count + lockResult.count
 }
 
 // ════════════════════════════════════════════════════════════════════════

@@ -4,6 +4,7 @@ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { requireRole } from '@/lib/auth/session'
 import { escapeCsvField } from '@/lib/reports-csv'
 import { buildBackupEnvelope, BACKUP_FORMAT, BACKUP_VERSION } from '@/lib/backup-format'
+import { isNotificationChannelEnabled } from '@/lib/notification-channels'
 
 // GET /api/data-export?format=json|csv
 //
@@ -81,6 +82,25 @@ export async function GET(req: NextRequest) {
       staffCount: staff.length,
     }),
   })
+
+  // §BACKUP-NOTIFICATION: Create notification for backup completion
+  try {
+    const backupEnabled = await isNotificationChannelEnabled(business.id, 'backups')
+    if (backupEnabled) {
+      await db.notification.create({
+        data: {
+          businessId: business.id,
+          type: 'backup',
+          title: 'Backup Completed',
+          body: `Data export (${format.toUpperCase()}) completed — ${parties.length} parties, ${products.length} products, ${invoices.length} invoices`,
+          link: 'settings',
+          isRead: false,
+        },
+      })
+    }
+  } catch (notifErr) {
+    console.error('Backup notification failed (non-fatal):', notifErr)
+  }
 
   if (format === 'csv') {
     // §CSV-EXPORT: Build a CSV of transactions with proper RFC 4180 escaping

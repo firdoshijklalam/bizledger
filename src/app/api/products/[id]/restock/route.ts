@@ -4,6 +4,7 @@ import { apiError } from '@/lib/api-error'
 import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { requireRole } from '@/lib/auth/session'
 import { computeWeightedAveragePrice, effectiveBulkUnits } from '@/lib/stock-engine'
+import { isNotificationChannelEnabled } from '@/lib/notification-channels'
 
 // POST /api/products/[id]/restock — quick stock increment
 // Security: verifies the product belongs to the current business.
@@ -91,6 +92,30 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         description: `Manual restock: +${addQty} ${existing.unit}`,
       },
     }).catch(() => {}) // non-fatal if StockMovement table doesn't exist yet
+
+    // §LOW-STOCK-NOTIFICATION: Check if product was low-stock before restock
+    // and now is above threshold → create notification
+    const wasLowStock = existing.stock <= existing.lowStockThreshold
+    const isNowAboveThreshold = updated.stock > updated.lowStockThreshold
+    if (wasLowStock && isNowAboveThreshold) {
+      try {
+        const lowStockEnabled = await isNotificationChannelEnabled(business.id, 'lowStock')
+        if (lowStockEnabled) {
+          await db.notification.create({
+            data: {
+              businessId: business.id,
+              type: 'low-stock',
+              title: 'Low Stock Resolved',
+              body: `${existing.name} is now back in stock (${updated.stock} ${updated.unit})`,
+              link: `inventory`,
+              isRead: false,
+            },
+          })
+        }
+      } catch (notifErr) {
+        console.error('Low-stock resolution notification failed (non-fatal):', notifErr)
+      }
+    }
 
     return NextResponse.json({ ok: true, product: updated })
   } catch (e) {

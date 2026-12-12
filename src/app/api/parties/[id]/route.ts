@@ -4,6 +4,7 @@ import { generateSearchTags } from '@/lib/transliteration'
 import { apiError } from '@/lib/api-error'
 import { requireRole } from '@/lib/auth/session'
 import { serializeDecimals } from '@/lib/decimal-serializer'
+import { isNotificationChannelEnabled } from '@/lib/notification-channels'
 
 // /api/parties/[id] — CRUD for a single party.
 // Security: all operations verify the party belongs to the current business.
@@ -88,6 +89,12 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     const searchTags = body.name !== existing.name
       ? JSON.stringify(generateSearchTags(body.name || ''))
       : undefined
+    
+    // §GRADE-CHANGE-NOTIFICATION: Detect grade change and create notification
+    const gradeChanged = body.qualityGrade !== undefined && body.qualityGrade !== existing.qualityGrade
+    const oldGrade = existing.qualityGrade
+    const newGrade = gradeChanged ? body.qualityGrade : existing.qualityGrade
+    
     const updated = await db.party.update({
       where: { id },
       data: {
@@ -117,6 +124,28 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         ...(searchTags ? { searchTags } : {}),
       },
     })
+
+    // §GRADE-CHANGE-NOTIFICATION: Fire after successful update
+    if (gradeChanged) {
+      try {
+        const gradeEnabled = await isNotificationChannelEnabled(businessId, 'gradeChanges')
+        if (gradeEnabled) {
+          await db.notification.create({
+            data: {
+              businessId,
+              type: 'grade',
+              title: 'Customer Grade Changed',
+              body: `${updated.name} grade changed: ${oldGrade} → ${newGrade}`,
+              link: `khata`,
+              isRead: false,
+            },
+          })
+        }
+      } catch (notifErr) {
+        console.error('Grade change notification failed (non-fatal):', notifErr)
+      }
+    }
+
     return NextResponse.json(serializeDecimals(updated))
   } catch (e) {
     return apiError(e, "Request failed")

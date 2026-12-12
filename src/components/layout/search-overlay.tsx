@@ -4,7 +4,7 @@ import { useAppStore } from '@/store/app-store'
 import { useI18n } from '@/store/i18n-store'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Search, X, User, Package, Receipt, ArrowLeftRight } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useRef, useCallback } from 'react'
 import type { Party, Product, Invoice, Transaction } from '@/lib/types'
 import { formatCurrency, formatDate, getGradeMeta } from '@/lib/utils'
 import {
@@ -19,11 +19,23 @@ export function SearchOverlay() {
   const { showSearch, setShowSearch, setActiveView, setSelectedPartyId, setSelectedProductId, setSelectedInvoiceId, setOverlayInvoiceId } = useAppStore()
   const { t } = useI18n()
   const [q, setQ] = useState('')
+  const [debouncedQ, setDebouncedQ] = useState('')
+  const debounceRef = useRef<NodeJS.Timeout | null>(null)
   const voiceProps = useVoiceInput<HTMLInputElement>((text) => setQ(text))
   const [parties, setParties] = useState<Party[]>([])
   const [products, setProducts] = useState<Product[]>([])
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [txns, setTxns] = useState<Transaction[]>([])
+  const [showMore, setShowMore] = useState<Record<string, boolean>>({})
+
+  // Debounce search query (200ms)
+  useEffect(() => {
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    debounceRef.current = setTimeout(() => {
+      setDebouncedQ(q)
+    }, 200)
+    return () => { if (debounceRef.current) clearTimeout(debounceRef.current) }
+  }, [q])
 
   useEffect(() => {
     if (!showSearch) return
@@ -49,7 +61,7 @@ export function SearchOverlay() {
   // pre-computed aliases (so the engine knows which alias maps to which visible
   // span — this is what makes highlight mapping correct).
   const results = useMemo(() => {
-    if (!q.trim() || q.trim().length < 2) return null
+    if (!debouncedQ.trim() || debouncedQ.trim().length < 2) return null
 
     // §ENTITY-MAPPERS: Convert each domain entity to a SearchableEntity
     // carrying canonical text + aliases. Aliases are precomputed once per
@@ -126,7 +138,7 @@ export function SearchOverlay() {
       products,
       invoices,
       transactions: txns,
-      query: q,
+      query: debouncedQ,
       partyToEntity: (p: Party) => partyEntities.find((e) => e.id === p.id)!,
       productToEntity: (p: Product) => productEntities.find((e) => e.id === p.id)!,
       invoiceToEntity: (i: Invoice) => invoiceEntities.find((e) => e.id === i.id)!,
@@ -136,7 +148,7 @@ export function SearchOverlay() {
       maxTxnsPerParty: 3,
     })
     return result
-  }, [q, parties, products, invoices, txns])
+  }, [debouncedQ, parties, products, invoices, txns])
 
   const close = () => {
     setQ('')
@@ -166,6 +178,37 @@ export function SearchOverlay() {
       results.transactions.length > 0 ||
       results.relatedInvoices.length > 0 ||
       results.relatedTransactions.length > 0)
+
+  const toggleShowMore = useCallback((section: string) => {
+    setShowMore(prev => ({ ...prev, [section]: !prev[section] }))
+  }, [])
+
+  const renderSection = useCallback((
+    title: string,
+    items: any[],
+    maxPerSection: number,
+    renderItem: (item: any, index: number) => React.ReactNode,
+    keyPrefix: string
+  ) => {
+    const isExpanded = showMore[title]
+    const displayItems = isExpanded ? items : items.slice(0, maxPerSection)
+    const hasMore = items.length > maxPerSection
+
+    return (
+      <Section title={title}>
+        {displayItems.map((m, i) => renderItem(m, i))}
+        {hasMore && (
+          <button
+            onClick={() => toggleShowMore(title)}
+            className="w-full py-2 text-xs text-primary font-medium hover:text-primary/80 border-t border-border flex items-center justify-center gap-1"
+          >
+            {isExpanded ? <X className="w-3 h-3" /> : <Search className="w-3 h-3" />}
+            {isExpanded ? 'Show less' : `Show ${items.length - maxPerSection} more`}
+          </button>
+        )}
+      </Section>
+    )
+  }, [showMore, toggleShowMore])
 
   return (
     <AnimatePresence>
@@ -224,8 +267,11 @@ export function SearchOverlay() {
 
             {/* §PARTIES: Highlight visible canonical name using SearchMatch.highlightRanges */}
             {results && results.parties.length > 0 && (
-              <Section title="Parties">
-                {results.parties.map((m) => {
+              renderSection(
+                'Parties',
+                results.parties,
+                6,
+                (m) => {
                   const p = m.item
                   const meta = getGradeMeta(p.qualityGrade)
                   return (
@@ -244,14 +290,18 @@ export function SearchOverlay() {
                       <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${meta.bg} ${meta.color} shrink-0`}>{p.qualityGrade}</span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Parties'
+              )
             )}
 
             {/* §PRODUCTS: Same engine, same highlight mapping */}
             {results && results.products.length > 0 && (
-              <Section title="Products">
-                {results.products.map((m) => {
+              renderSection(
+                'Products',
+                results.products,
+                6,
+                (m) => {
                   const p = m.item
                   return (
                     <button
@@ -269,14 +319,18 @@ export function SearchOverlay() {
                       <span className="text-sm font-semibold tabular shrink-0">{formatCurrency(p.salePrice)}</span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Products'
+              )
             )}
 
             {/* §INVOICES: Direct invoice matches — show party name + highlight */}
             {results && results.invoices.length > 0 && (
-              <Section title="Invoices">
-                {results.invoices.map((m) => {
+              renderSection(
+                'Invoices',
+                results.invoices,
+                6,
+                (m) => {
                   const i = m.item
                   const partyName = i.party?.name || 'Walk-in'
                   // §INVOICE-HIGHLIGHT: If matched via party name, highlight the party
@@ -303,14 +357,18 @@ export function SearchOverlay() {
                       <span className="text-sm font-semibold tabular shrink-0">{formatCurrency(i.grandTotal)}</span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Invoices'
+              )
             )}
 
             {/* §RELATED-INVOICES: Invoices belonging to matched parties (Stage D) */}
             {results && results.relatedInvoices.length > 0 && (
-              <Section title="Related Invoices">
-                {results.relatedInvoices.map((m, idx) => {
+              renderSection(
+                'Related Invoices',
+                results.relatedInvoices,
+                6,
+                (m, idx) => {
                   const i = m.item
                   const partyName = m.relatedPartyName || i.party?.name || 'Walk-in'
                   const partyRanges = m.relatedPartyHighlightRanges || []
@@ -332,14 +390,18 @@ export function SearchOverlay() {
                       <span className="text-sm font-semibold tabular shrink-0">{formatCurrency(i.grandTotal)}</span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Related Invoices'
+              )
             )}
 
             {/* §TRANSACTIONS: Direct transaction matches — show party name */}
             {results && results.transactions.length > 0 && (
-              <Section title="Transactions">
-                {results.transactions.map((m) => {
+              renderSection(
+                'Transactions',
+                results.transactions,
+                6,
+                (m) => {
                   const tx = m.item
                   const partyName = (tx as any).party?.name || m.relatedPartyName || ''
                   const descRanges = m.matchType === 'secondary-field' && partyName ? [] : m.highlightRanges
@@ -373,14 +435,18 @@ export function SearchOverlay() {
                       </span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Transactions'
+              )
             )}
 
             {/* §RELATED-TRANSACTIONS: Transactions belonging to matched parties */}
             {results && results.relatedTransactions.length > 0 && (
-              <Section title="Related Transactions">
-                {results.relatedTransactions.map((m, idx) => {
+              renderSection(
+                'Related Transactions',
+                results.relatedTransactions,
+                6,
+                (m, idx) => {
                   const tx = m.item
                   const partyName = m.relatedPartyName || (tx as any).party?.name || ''
                   const partyRanges = m.relatedPartyHighlightRanges || []
@@ -413,8 +479,9 @@ export function SearchOverlay() {
                       </span>
                     </button>
                   )
-                })}
-              </Section>
+                },
+                'Related Transactions'
+              )
             )}
           </div>
         </motion.div>
