@@ -48,6 +48,8 @@ export function TopAppBar() {
   useEffect(() => {
     if (unreadTotal === 0 && business) {
       let mounted = true
+      let attempt = 0
+      const maxAttempts = 3
       const fetchUnread = async () => {
         try {
           const res = await fetch('/api/notifications?limit=1')
@@ -62,12 +64,27 @@ export function TopAppBar() {
           }
         } catch (e) {
           console.warn('[TopAppBar] Unread fetch error:', e)
+          attempt++
+          if (mounted && attempt < maxAttempts) {
+            setTimeout(fetchUnread, 500 * attempt)
+          }
         }
       }
-      const timer = setTimeout(fetchUnread, 2000)
-      return () => { mounted = false; clearTimeout(timer) }
+      // Initial fetch after a short delay to allow app-shell fetch to complete
+      const timer = setTimeout(fetchUnread, 500)
+      // Retry if still 0 after initial fetch
+      const checkTimer = setInterval(() => {
+        if (!mounted) return
+        const currentUnread = useNotificationStore.getState().unreadTotal
+        if (currentUnread === 0) {
+          fetchUnread()
+        } else {
+          clearInterval(checkTimer)
+        }
+      }, 3000)
+      return () => { mounted = false; clearTimeout(timer); clearInterval(checkTimer) }
     }
-  }, [unreadTotal, business, setUnreadTotal])
+  }, [business, setUnreadTotal])
 
   const titleKey = VIEW_TITLES[activeView] || 'app.name'
 
