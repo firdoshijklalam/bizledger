@@ -213,16 +213,30 @@ export function AppShell() {
   useEffect(() => {
     if (!businessLoaded || !business) return
     let mounted = true
+    let attempt = 0
+    const maxAttempts = 3
     const fetchUnread = async () => {
       try {
         const res = await fetch('/api/notifications?limit=1')
-        if (!res.ok) return
+        if (!res.ok) {
+          if (res.status === 401) {
+            // Session expired — let the auth redirect handle it
+            return
+          }
+          throw new Error(`HTTP ${res.status}`)
+        }
         const data = await res.json()
         if (mounted) {
           setUnreadTotal(data.unreadTotal ?? 0)
         }
-      } catch {
-        // Non-fatal — badge will show 0 until user opens NotificationsView
+      } catch (e) {
+        // Retry on network errors
+        attempt++
+        if (mounted && attempt < maxAttempts) {
+          setTimeout(fetchUnread, 1000 * attempt)
+        } else {
+          console.warn('[AppShell] Unread badge fetch failed after retries:', e)
+        }
       }
     }
     fetchUnread()

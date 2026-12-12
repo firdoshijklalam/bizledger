@@ -1,5 +1,6 @@
 'use client'
 
+import { useEffect } from 'react'
 import { useAppStore } from '@/store/app-store'
 import { useI18n } from '@/store/i18n-store'
 import { useTheme } from 'next-themes'
@@ -39,6 +40,30 @@ export function TopAppBar() {
   // is called from NotificationsView + the initial fetch on app mount.
   // TopAppBar re-renders immediately when unreadTotal changes in the store.
   const unreadTotal = useNotificationStore((s) => s.unreadTotal)
+  const setUnreadTotal = useNotificationStore((s) => s.setUnreadTotal)
+
+  // §BADGE-SYNC-FALLBACK: If the shared store still shows 0 after mount,
+  // fetch the unread count directly. This handles race conditions where
+  // the app-shell fetch hasn't completed or failed.
+  useEffect(() => {
+    if (unreadTotal === 0 && business) {
+      let mounted = true
+      const fetchUnread = async () => {
+        try {
+          const res = await fetch('/api/notifications?limit=1')
+          if (!res.ok) return
+          const data = await res.json()
+          if (mounted) {
+            setUnreadTotal(data.unreadTotal ?? 0)
+          }
+        } catch {
+          // Non-fatal — the app-shell fetch will eventually succeed
+        }
+      }
+      const timer = setTimeout(fetchUnread, 2000)
+      return () => { mounted = false; clearTimeout(timer) }
+    }
+  }, [unreadTotal, business, setUnreadTotal])
 
   const titleKey = VIEW_TITLES[activeView] || 'app.name'
 
