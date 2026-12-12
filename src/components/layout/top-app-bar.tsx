@@ -51,13 +51,17 @@ export function TopAppBar() {
       const fetchUnread = async () => {
         try {
           const res = await fetch('/api/notifications?limit=1')
-          if (!res.ok) return
+          if (!res.ok) {
+            console.warn('[TopAppBar] Unread fetch failed:', res.status)
+            return
+          }
           const data = await res.json()
           if (mounted) {
+            console.log('[TopAppBar] Fetched unreadTotal:', data.unreadTotal)
             setUnreadTotal(data.unreadTotal ?? 0)
           }
-        } catch {
-          // Non-fatal — the app-shell fetch will eventually succeed
+        } catch (e) {
+          console.warn('[TopAppBar] Unread fetch error:', e)
         }
       }
       const timer = setTimeout(fetchUnread, 2000)
