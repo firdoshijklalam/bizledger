@@ -30,10 +30,13 @@ export interface VisibleRange {
 
 export type MatchType =
   | 'full-exact-prefix'
+  | 't9-prefix'
   | 'full-exact-infix'
   | 'full-exact-suffix'
   | 'full-bengali-variant'
   | 'full-alias'
+  | 't9-contiguous'
+  | 'phone-contiguous'
   | 'all-tokens'
   | 'multi-token'
   | 'single-token-prefix'
@@ -69,6 +72,8 @@ export interface SearchableEntity<T> {
   /** For invoices/transactions: linked party info */
   partyId?: string
   partyName?: string
+  /** Pre-computed T9 encoding of canonical name for instant dialer-style matching */
+  t9Encoding?: string
 }
 
 // ─── Alias data model ──────────────────────────────────────────────────────
@@ -163,6 +168,78 @@ const BENGALI_TO_ENGLISH: Record<string, string[]> = (() => {
 function getBengaliEnglishEquivalents(word: string): string[] {
   const n = normalize(word)
   return BENGALI_TO_ENGLISH[n] || []
+}
+
+// ─── T9 Keypad Mapping (iOS Phone Dialer style: 724 → "Rahim") ─────────────
+
+/** T9 keypad mapping: digit → letters (standard phone keypad) */
+const T9_MAP: Record<string, string[]> = {
+  '2': ['a', 'b', 'c'],
+  '3': ['d', 'e', 'f'],
+  '4': ['g', 'h', 'i'],
+  '5': ['j', 'k', 'l'],
+  '6': ['m', 'n', 'o'],
+  '7': ['p', 'q', 'r', 's'],
+  '8': ['t', 'u', 'v'],
+  '9': ['w', 'x', 'y', 'z'],
+}
+
+/** Reverse T9 map: letter → digit (for encoding names to digit sequences) */
+const LETTER_TO_T9: Record<string, string> = (() => {
+  const m: Record<string, string> = {}
+  for (const [digit, letters] of Object.entries(T9_MAP)) {
+    for (const l of letters) m[l] = digit
+  }
+  return m
+})()
+
+/**
+ * Encode a string (name) into its T9 digit sequence.
+ * Used for pre-indexing so "Rahim" → "72446" enables instant 724 prefix matching.
+ * Strips non-letters, lowercases.
+ */
+export function encodeT9(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z]/g, '')
+    .split('')
+    .map((ch) => LETTER_TO_T9[ch] || '')
+    .join('')
+}
+
+/**
+ * Check if a query digit sequence (e.g., "724") matches a name's T9 encoding
+ * via CONTIGUOUS prefix matching (iOS dialer style).
+ * "724" matches "Rahim" (72446) because "724" is a prefix of the name's T9.
+ * "72" matches "Rahim" because "72" is a prefix.
+ * Does NOT match "724" inside "7324" (non-contiguous).
+ */
+export function t9PrefixMatch(queryDigits: string, nameT9: string): boolean {
+  if (!queryDigits || !nameT9) return false
+  return nameT9.startsWith(queryDigits)
+}
+
+/**
+ * Check if a query digit sequence matches anywhere in name T9 (contiguous).
+ * For "724" to match "Rahim" (72446), "724" must appear as a contiguous substring.
+ * This is stricter than fuzzy - it's the iOS dialer behavior.
+ */
+export function t9ContiguousMatch(queryDigits: string, nameT9: string): boolean {
+  if (!queryDigits || !nameT9) return false
+  return nameT9.includes(queryDigits)
+}
+
+/**
+ * Check if a query digit sequence matches contiguously in a phone number.
+ * Strips non-digits from phone, then checks if query digits appear as
+ * a contiguous substring. This enables "7123" to match "01712345678".
+ * Used for Google Contacts / iOS dialer style phone number search.
+ */
+export function phoneContiguousDigitMatch(queryDigits: string, phone: string): boolean {
+  if (!queryDigits || !phone) return false
+  const digitsOnly = phone.replace(/\D/g, '')
+  if (digitsOnly.length < queryDigits.length) return false
+  return digitsOnly.includes(queryDigits)
 }
 
 // ─── Tokenization ──────────────────────────────────────────────────────────
@@ -695,28 +772,34 @@ function positionTier(p: Position): number {
 
 /**
  * §SCORE-TIERS (lower = better):
- *   0.0  full-exact-prefix    — full query exact substring, prefix
- *   0.5  full-exact-infix     — full query exact substring, infix
- *   1.0  full-exact-suffix    — full query exact substring, suffix
- *   1.5  full-bengali-variant — full query matches via bn vowel normalization
- *   2.0  full-alias           — full query matches an alias tag
- *   3.0  all-tokens           — all query tokens matched (any combination)
- *   4.0  multi-token           — multiple (but not all) tokens matched
- *   4.5  single-token-prefix  — single token exact match, prefix
- *   5.0  single-token          — single token exact match
- *   5.5  single-alias          — single token via alias
- *   6.0  bengali-variant      — single token via bn vowel variant
- *   6.5  common-word           — via common word dictionary
- *   7.0  controlled-fuzzy-alias — via controlled fuzzy on alias (≤2 edit)
- *   8.0  secondary-field        — phone/sku match
+ *   0.0  full-exact-prefix       — full query exact substring, prefix
+ *   0.3  t9-prefix               — query digits match name T9 prefix (iOS dialer)
+ *   0.5  full-exact-infix        — full query exact substring, infix
+ *   1.0  full-exact-suffix       — full query exact substring, suffix
+ *   1.5  full-bengali-variant    — full query matches via bn vowel normalization
+ *   2.0  full-alias              — full query matches an alias tag
+ *   2.3  t9-contiguous           — query digits match name T9 anywhere contiguous
+ *   2.5  phone-contiguous        — query digits match phone number contiguous
+ *   3.0  all-tokens              — all query tokens matched (any combination)
+ *   4.0  multi-token             — multiple (but not all) tokens matched
+ *   4.5  single-token-prefix     — single token exact match, prefix
+ *   5.0  single-token            — single token exact match
+ *   5.5  single-alias            — single token via alias
+ *   6.0  bengali-variant         — single token via bn vowel variant
+ *   6.5  common-word             — via common word dictionary
+ *   7.0  controlled-fuzzy-alias  — via controlled fuzzy on alias (≤2 edit)
+ *   8.0  secondary-field          — phone/sku match
  */
 function tierScore(matchType: MatchType): number {
   switch (matchType) {
     case 'full-exact-prefix': return 0.0
+    case 't9-prefix': return 0.3
     case 'full-exact-infix': return 0.5
     case 'full-exact-suffix': return 1.0
     case 'full-bengali-variant': return 1.5
     case 'full-alias': return 2.0
+    case 't9-contiguous': return 2.3
+    case 'phone-contiguous': return 2.5
     case 'all-tokens': return 3.0
     case 'multi-token': return 4.0
     case 'single-token-prefix': return 4.5
@@ -769,6 +852,63 @@ export function searchEntities<T>(entities: SearchableEntity<T>[], query: string
         relatedPartyName: ent.partyName,
       })
       continue
+    }
+
+    // ── LEVEL 1.5: T9 keypad prefix/contiguous match (iOS dialer style)
+    // Query must be digits only (2-9). Matches pre-computed t9Encoding prefix or contiguous.
+    // Example: query "724" → matches "Rahim" (t9Encoding="72446") via prefix.
+    // This tier ranks just below full-exact-prefix but above full-exact-infix.
+    const isDigitQuery = /^[2-9]{2,}$/.test(q)
+    if (isDigitQuery && ent.t9Encoding) {
+      if (t9PrefixMatch(q, ent.t9Encoding)) {
+        matches.push({
+          item: ent.item,
+          score: tierScore('t9-prefix'),
+          matchType: 't9-prefix',
+          matchedQueryTokens: [q],
+          matchedAliases: [],
+          highlightRanges: [],
+          relatedPartyId: ent.partyId,
+          relatedPartyName: ent.partyName,
+        })
+        continue
+      }
+      if (t9ContiguousMatch(q, ent.t9Encoding)) {
+        matches.push({
+          item: ent.item,
+          score: tierScore('t9-contiguous'),
+          matchType: 't9-contiguous',
+          matchedQueryTokens: [q],
+          matchedAliases: [],
+          highlightRanges: [],
+          relatedPartyId: ent.partyId,
+          relatedPartyName: ent.partyName,
+        })
+        continue
+      }
+    }
+
+    // ── LEVEL 1.6: Phone number contiguous digit match (Google Contacts style)
+    // Query must be digits only (0-9, 3+ chars). Matches contiguous digits in phone field.
+    // Example: query "7123" → matches phone "01712345678".
+    // This tier ranks just below t9-contiguous but above full-bengali-variant.
+    const isPhoneDigitQuery = /^\d{3,}$/.test(q)
+    if (isPhoneDigitQuery && ent.secondary && ent.secondary.length > 0) {
+      for (const phone of ent.secondary) {
+        if (phone && phoneContiguousDigitMatch(q, phone)) {
+          matches.push({
+            item: ent.item,
+            score: tierScore('phone-contiguous'),
+            matchType: 'phone-contiguous',
+            matchedQueryTokens: [q],
+            matchedAliases: [],
+            highlightRanges: [],
+            relatedPartyId: ent.partyId,
+            relatedPartyName: ent.partyName,
+          })
+          continue
+        }
+      }
     }
 
     // ── LEVEL 2: Full-query Bengali vowel-variant match in canonical

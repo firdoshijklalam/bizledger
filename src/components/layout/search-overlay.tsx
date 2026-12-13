@@ -10,6 +10,7 @@ import { formatCurrency, formatDate, getGradeMeta } from '@/lib/utils'
 import {
   searchAll,
   generateAliasesWithSpans,
+  encodeT9,
   type SearchableEntity,
 } from '@/lib/search-engine'
 import { highlightRanges } from '@/lib/highlight'
@@ -88,6 +89,7 @@ export function SearchOverlay() {
         canonical: p.name || '',
         secondary: [p.phone || ''].filter(Boolean),
         aliases,
+        t9Encoding: encodeT9(p.name || ''),
       }
     })
 
@@ -110,6 +112,7 @@ export function SearchOverlay() {
         canonical: p.name || '',
         secondary: [p.sku || '', p.category || '', p.subCategory || ''].filter(Boolean),
         aliases,
+        t9Encoding: encodeT9(p.name || ''),
       }
     })
 
@@ -119,6 +122,7 @@ export function SearchOverlay() {
       canonical: i.invoiceNumber || '',
       secondary: [i.party?.name || ''].filter(Boolean),
       aliases: generateAliasesWithSpans(i.invoiceNumber || ''),
+      t9Encoding: encodeT9(i.invoiceNumber || ''),
       partyId: i.partyId || undefined,
       partyName: i.party?.name || undefined,
     }))
@@ -129,6 +133,7 @@ export function SearchOverlay() {
       canonical: t.description || t.type || '',
       secondary: [t.category || '', (t as any).party?.name || ''].filter(Boolean),
       aliases: generateAliasesWithSpans(t.description || t.type || ''),
+      t9Encoding: encodeT9(t.description || t.type || ''),
       partyId: t.partyId || undefined,
       partyName: (t as any).party?.name || undefined,
     }))

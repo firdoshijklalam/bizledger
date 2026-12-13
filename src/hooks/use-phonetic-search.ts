@@ -3,6 +3,7 @@
 import { useMemo } from 'react'
 import Fuse from 'fuse.js'
 import { phoneticMatch, transliterateBengaliToEnglish, transliterateEnglishToBengali } from '@/lib/transliteration'
+import { encodeT9, phoneContiguousDigitMatch } from '@/lib/search-engine'
 
 /**
  * §FUZZY-SEARCH: usePhoneticSearch — SHARED search hook used by ALL screens.
@@ -138,6 +139,47 @@ export function usePhoneticSearch<T extends Record<string, any>>(
           matched = true
           score = 900
           if (name.startsWith(queryTransliteratedNormalized)) score += 400
+        }
+      }
+
+      // §T9-KEYPAD: iOS dialer style digit-to-letter matching (724 → Rahim)
+      // If query is digits 2-9, check against pre-computed or on-the-fly T9 encoding of name.
+      // Priority: 950 (between exact-substring 1000 and cross-lingual 900)
+      const isDigitQuery = /^[2-9]{2,}$/.test(normalizedQuery)
+      if (!matched && isDigitQuery) {
+        const nameT9 = encodeT9(name)
+        if (nameT9.startsWith(normalizedQuery)) {
+          matched = true
+          score = 950
+        } else if (nameT9.includes(normalizedQuery)) {
+          matched = true
+          score = 850
+        }
+      }
+
+      // §PHONE-CONTIGUOUS: Google Contacts style contiguous digit matching in phone numbers
+      // If query is digits (0-9, 3+ chars), check against phone field for contiguous match.
+      // Example: "7123" matches "01712345678". Priority: 800 (below T9 but above token).
+      const isPhoneDigitQuery = /^\d{3,}$/.test(normalizedQuery)
+      if (!matched && isPhoneDigitQuery) {
+        // Check searchFields for phone-like values
+        for (const field of searchFields) {
+          const phoneVal = (item[field] || '').toString()
+          if (phoneVal && phoneContiguousDigitMatch(normalizedQuery, phoneVal)) {
+            matched = true
+            score = 800
+            break
+          }
+        }
+        // Also check getSearchValues if provided
+        if (!matched && getSearchValues) {
+          for (const val of getSearchValues(item)) {
+            if (val && phoneContiguousDigitMatch(normalizedQuery, val)) {
+              matched = true
+              score = 800
+              break
+            }
+          }
         }
       }
 
