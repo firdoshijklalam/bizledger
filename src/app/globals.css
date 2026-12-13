@@ -25,20 +25,20 @@
   --space-ios-touch: 44px;      /* min 44x44 touch target */
 
   /* iOS Colors (Theme-aware via CSS variables) */
-  --color-ios-card-bg: var(--card);
-  --color-ios-card-border: color-mix(in oklch, var(--foreground) 8%, transparent);
-  --color-ios-segmented-bg: var(--muted);
-  --color-ios-segmented-active: var(--primary);
-  --color-ios-segmented-text: var(--primary-foreground);
-  --color-ios-input-bg: color-mix(in oklch, var(--background) 60%, transparent);
-  --color-ios-input-border: color-mix(in oklch, var(--foreground) 10%, transparent);
-  --color-ios-input-focus: color-mix(in oklch, var(--primary) 30%, transparent);
-  --color-ios-glass-bg: color-mix(in oklch, var(--background) 72%, transparent);
-  --color-ios-glass-border: color-mix(in oklch, var(--foreground) 8%, transparent);
-  --color-ios-grabber: color-mix(in oklch, var(--foreground) 10%, transparent);
-  --color-ios-switch-on: var(--primary);
-  --color-ios-switch-off: color-mix(in oklch, var(--foreground) 20%, transparent);
-}
+    --color-ios-card-bg: var(--card);
+    --color-ios-card-border: color-mix(in oklch, var(--foreground) 8%, transparent);
+    --color-ios-segmented-bg: var(--muted);
+    --color-ios-segmented-active: var(--primary);
+    --color-ios-segmented-text: var(--primary-foreground);
+    --color-ios-input-bg: color-mix(in oklch, var(--background) 60%, transparent);
+    --color-ios-input-border: color-mix(in oklch, var(--foreground) 10%, transparent);
+    --color-ios-input-focus: color-mix(in oklch, var(--primary) 30%, transparent);
+    --color-ios-glass-bg: color-mix(in oklch, var(--background) 96%, transparent);
+    --color-ios-glass-border: color-mix(in oklch, var(--foreground) 10%, transparent);
+    --color-ios-grabber: color-mix(in oklch, var(--foreground) 10%, transparent);
+    --color-ios-switch-on: var(--primary);
+    --color-ios-switch-off: color-mix(in oklch, var(--foreground) 20%, transparent);
+  }
 
 /* Frosted Glass Utility (ONLY for fixed/positioned surfaces) */
 .ios-glass {
@@ -363,17 +363,17 @@
     background-color: oklch(0.14 0.015 160);
   }
   .dark header {
-    background: oklch(0.14 0.015 160 / 0.7) !important;
-    backdrop-filter: blur(20px) saturate(180%);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-    border-bottom-color: oklch(1 0 0 / 8%) !important;
-  }
-  .dark nav[class*="fixed"][class*="bottom"] {
-    background: oklch(0.14 0.015 160 / 0.8) !important;
-    backdrop-filter: blur(20px) saturate(180%);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-    border-top-color: oklch(1 0 0 / 8%) !important;
-  }
+      background: oklch(0.14 0.015 160 / 0.96) !important;
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      border-bottom-color: oklch(1 0 0 / 10%) !important;
+    }
+    .dark nav[class*="fixed"][class*="bottom"] {
+      background: oklch(0.14 0.015 160 / 0.96) !important;
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      border-top-color: oklch(1 0 0 / 10%) !important;
+    }
   .dark .bg-primary { box-shadow: 0 0 20px -4px oklch(0.72 0.17 155 / 0.4); }
 }
 
