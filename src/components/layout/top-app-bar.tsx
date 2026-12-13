@@ -46,26 +46,19 @@ export function TopAppBar() {
   // fetch the unread count directly. This handles race conditions where
   // the app-shell fetch hasn't completed or failed.
   useEffect(() => {
-    console.error('[TopAppBar] Badge sync effect running, unreadTotal:', unreadTotal, 'business:', !!business)
     if (unreadTotal === 0 && business) {
       let mounted = true
       let attempt = 0
       const maxAttempts = 3
       const fetchUnread = async () => {
         try {
-          console.error('[TopAppBar] Fetching unread...')
           const res = await fetch('/api/notifications?limit=1')
-          if (!res.ok) {
-            console.warn('[TopAppBar] Unread fetch failed:', res.status)
-            return
-          }
+          if (!res.ok) return
           const data = await res.json()
           if (mounted) {
-            console.error('[TopAppBar] Fetched unreadTotal:', data.unreadTotal)
             setUnreadTotal(data.unreadTotal ?? 0)
           }
         } catch (e) {
-          console.error('[TopAppBar] Unread fetch error:', e)
           attempt++
           if (mounted && attempt < maxAttempts) {
             setTimeout(fetchUnread, 500 * attempt)
@@ -89,9 +82,6 @@ export function TopAppBar() {
   }, [business, setUnreadTotal])
 
   const titleKey = VIEW_TITLES[activeView] || 'app.name'
-
-  // Debug: log render value
-  console.error('[TopAppBar] RENDER unreadTotal:', unreadTotal)
 
   return (
     <header className="sticky top-0 z-30 h-14 ios-glass">

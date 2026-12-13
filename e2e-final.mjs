@@ -27,13 +27,16 @@ async function runAudit() {
     const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
     const page = await context.newPage();
     
-    const errors = { console: [], page: [], network: [] };
+    const errors = { console: [], page: [], network: [], network404: [] };
     page.on('console', msg => { if (msg.type() === 'error') errors.console.push(msg.text()); });
     page.on('pageerror', err => errors.page.push(err.message));
     page.on('response', resp => {
       if (resp.url().includes('/api/')) {
         if (resp.status() >= 500) errors.network.push({ url: resp.url(), status: resp.status() });
         if (resp.status() === 401) errors.network.push({ url: resp.url(), status: 401 });
+      }
+      if (resp.status() === 404) {
+        errors.network404.push(resp.url());
       }
     });
 
@@ -137,19 +140,39 @@ async function runAudit() {
     
     // 6. NOTIFICATIONS
     console.log('\n6️⃣  Notifications');
-    await page.goto(`${BASE_URL}/notifications`, { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1000);
+    // Go to dashboard first to check badge in TopAppBar
+    await page.goto(`${BASE_URL}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(2000);
     
     const notifData = await page.evaluate(async () => {
       const res = await fetch('/api/notifications');
       return res.ok ? res.json() : null;
     });
     const unreadFromAPI = notifData?.unreadTotal ?? 0;
+    
+    // Debug: check if badge element exists on dashboard
+    const badgeDebug = await page.evaluate(() => {
+      const btn = document.querySelector('header button[aria-label*="Notification"], header button[aria-label*="নোটিফিকেশন"], header button[aria-label*="Notifications"], header button[aria-label*="सूचनाएं"]');
+      const badge = btn?.querySelector('span');
+      return {
+        buttonExists: !!btn,
+        buttonAriaLabel: btn?.getAttribute('aria-label'),
+        badgeExists: !!badge,
+        badgeText: badge?.textContent?.trim(),
+        badgeClass: badge?.className
+      };
+    });
+    console.log('  Badge debug:', JSON.stringify(badgeDebug));
+    
     const badgeCount = await page.evaluate(() => {
-      const badge = document.querySelector('nav button[aria-label*="Notification"] span, nav button[aria-label*="নোটিফিকেশন"] span');
+      const badge = document.querySelector('header button[aria-label*="Notification"] span, header button[aria-label*="নোটিফিকেশন"] span, header button[aria-label*="Notifications"] span, header button[aria-label*="सूचनाएं"] span');
       return badge ? parseInt(badge.textContent?.trim() || '0') : 0;
     });
     console.log(`  ${badgeCount === unreadFromAPI ? '✅' : '❌'} Unread badge sync (API: ${unreadFromAPI}, Badge: ${badgeCount})`);
+    
+    // Also check notifications page
+    await page.goto(`${BASE_URL}/notifications`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1000);
     
     // 7. CRON CHECK
     console.log('\n7️⃣  Cron Check');
@@ -163,6 +186,10 @@ async function runAudit() {
     console.log(`  Console errors: ${errors.console.length}`);
     console.log(`  Page JS errors: ${errors.page.length}`);
     console.log(`  Network failures (500/401): ${errors.network.length}`);
+    console.log(`  404 resources: ${errors.network404.length}`);
+    if (errors.network404.length > 0) {
+      console.log('  404 URLs:', errors.network404.join(', '));
+    }
     
     await context.close();
     allResults.push({ viewport: vp.name, errors, passed: errors.console.length === 0 && errors.page.length === 0 && errors.network.length === 0 });
