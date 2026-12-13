@@ -26,6 +26,8 @@
 // §FLOAT-SAFETY: money is 2-decimal; compare rounded values so 0.005 float
 // noise never produces a spurious block/pass on the boundary.
 
+import { round2 } from '@/lib/numeric'
+
 export interface CreditLimitCheckInput {
   /** Party's CURRENT balance (+ve = they owe us). */
   currentBalance: number
@@ -46,10 +48,6 @@ export interface CreditLimitCheckResult {
   resultingExposure: number
 }
 
-function round2(v: number): number {
-  return Math.round(v * 100) / 100
-}
-
 /**
  * Pure credit-limit guard — no DB access, fully unit-testable.
  *
@@ -65,7 +63,8 @@ function round2(v: number): number {
 export function checkCreditLimitExposure(input: CreditLimitCheckInput): CreditLimitCheckResult {
   const limit = input.creditLimit == null ? null : round2(Number(input.creditLimit))
   const exposure = round2(input.additionalExposure)
-  const resulting = round2(input.currentBalance + exposure)
+  const currentBalanceRounded = round2(input.currentBalance) // §FLOAT-SAFETY: round currentBalance before adding
+  const resulting = round2(currentBalanceRounded + exposure)
 
   if (limit == null || !Number.isFinite(limit)) {
     return { applies: false, blocked: false, creditLimit: null, resultingExposure: resulting }

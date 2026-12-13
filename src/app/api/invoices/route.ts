@@ -121,6 +121,11 @@ export async function POST(req: NextRequest) {
     const business = await getCurrentBusiness()
     if (!business) return NextResponse.json({ error: 'No business' }, { status: 400 })
 
+    // §INPUT-VALIDATION: Validate items array exists and is non-empty
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      return NextResponse.json({ error: 'At least one item is required' }, { status: 400 })
+    }
+
     const invoice = await createInvoice(body, business)
 
     // §NOTIFICATION-SALE: Call the extracted core function (same logic, testable)

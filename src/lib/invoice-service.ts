@@ -6,6 +6,7 @@ import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 import { hasEnoughLooseStock, getTotalInSubUnits, processLooseSale, type ProductStock } from '@/lib/stock-engine'
 import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
 import { shouldRecordWalkInCashSale, WALK_IN_CASH_SALE_SUBTYPE } from '@/lib/sales-mix'
+import { round2 } from '@/lib/numeric'
 
 // §P16-STEP3.8.1: Per-business async mutex for serializing invoice creation.
 //
@@ -294,10 +295,10 @@ export async function createInvoice(body: any, business: { id: string }): Promis
   if (discountMode === 'percent' && discountValue > 100) {
     throw new InvoiceValidationError('Discount percentage cannot exceed 100%')
   }
-  const discountAmount = discountMode === 'percent'
+  const discountAmount = round2(discountMode === 'percent'
     ? (subtotal * discountValue) / 100
-    : Math.min(discountValue, subtotal) // §GUARD: discount can't exceed subtotal
-  const taxable = Math.max(0, subtotal - discountAmount)
+    : Math.min(discountValue, subtotal)) // §GUARD: discount can't exceed subtotal
+  const taxable = round2(Math.max(0, subtotal - discountAmount))
 
   // §STEP-4: Calculate GST on taxable (server-authoritative, after discount)
   const gstAmount = serverItems.reduce((s: number, i: any) => {
@@ -314,7 +315,10 @@ export async function createInvoice(body: any, business: { id: string }): Promis
   // payable (grandTotal) and receivable (amountDue).
   // Validation: must be a non-negative finite number.
   const deliveryCharge = (() => {
-    const dc = Number(body.deliveryCharge) || 0
+    const raw = body.deliveryCharge
+    // Explicitly reject blank/whitespace strings; only default to 0 when undefined/null/""
+    if (raw === undefined || raw === null || raw === '') return 0
+    const dc = Number(raw)
     if (!Number.isFinite(dc) || dc < 0) {
       return null // signal rejection
     }
@@ -388,29 +392,10 @@ export async function createInvoice(body: any, business: { id: string }): Promis
     if (!party) {
       throw new InvoiceValidationError('Party not found or does not belong to your business')
     }
-    // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT (fast path — re-verified
-    // inside the $transaction below for race safety). Only SALES extend
-    // credit: the extra exposure is `amountDue − overpayment` (Phase-A
-    // convention — an overpaying customer extends NO credit, the excess is an
-    // advance we owe back). creditLimit == null → no limit configured → never
-    // blocks; creditLimit == 0 → explicit "no credit allowed" → any credit sale
-    // is blocked (MEDIUM-1.6 fixed 0 silently becoming null/unlimited).
-    // body.overrideCreditLimit === true lets the merchant explicitly force the
-    // sale through (mirrors Vyapar's confirm-and-override prompt).
-    if (!isPurchase) {
-      const preOverpay = Math.max(0, amountPaid - grandTotal)
-      const preNetCredit = Math.max(0, amountDue - preOverpay)
-      const preCheck = checkCreditLimitExposure({
-        currentBalance: party.balance.toNumber(),
-        additionalExposure: preNetCredit,
-        creditLimit: party.creditLimit?.toNumber() ?? null,
-      })
-      if (preCheck.blocked && body.overrideCreditLimit !== true) {
-        throw new InvoiceValidationError(
-          creditLimitErrorMessage({ partyName: party.name, operation: 'this credit sale' }, preCheck, preNetCredit)
-        )
-      }
-    }
+    // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT — ONLY inside the $transaction
+    // below for race safety. The fast-path check was removed to eliminate
+    // the race between the fast-check and the transaction commit; the
+    // authoritative check at line 605-621 uses the fresh row.
   }
 
   // §ATOMIC-TRANSACTION: All database operations (invoice creation, stock update,

@@ -31,8 +31,15 @@ type BillingStatusFilter = 'all' | 'paid' | 'unpaid' | 'overdue' | 'hold'
 
 const isOverdue = (inv: Invoice): boolean => {
   if (inv.status === 'paid') return false
-  const created = new Date(inv.createdAt).getTime()
-  const daysSince = (Date.now() - created) / 86400000
+  const created = new Date(inv.createdAt)
+  // P0 #13: Use IST (Asia/Kolkata) date-only comparison instead of UTC Date.now()
+  // to match merchant's local midnight for overdue calculation.
+  const nowIST = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }))
+  const createdIST = new Date(created.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }))
+  // Strip time components for date-only comparison
+  nowIST.setHours(0, 0, 0, 0)
+  createdIST.setHours(0, 0, 0, 0)
+  const daysSince = (nowIST.getTime() - createdIST.getTime()) / 86400000
   return daysSince > 30 && inv.amountDue > 0
 }
 

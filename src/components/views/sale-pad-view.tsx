@@ -1144,8 +1144,9 @@ export function SalePadView() {
       toast.error(t('sale.cart.empty'))
       return
     }
-    // §2: Hard-stop — block if Ledger Due > 0 AND Customer == null
-    if (ledgerDue > 0 && !customer) {
+    // §2: Hard-stop — block if Ledger Due > 0 OR Pick Up Later, AND Customer == null
+    // Unified with handleDone: both credit sales AND pickup require a customer.
+    if ((ledgerDue > 0 || fulfillmentStatus === 'pickup') && !customer) {
       // §UX-REFINEMENT: Trigger animated RED warning (re-animates every failure)
       triggerRedWarningBox()
       toast.error(t('sale.credit.mandatory'), {
@@ -1172,15 +1173,15 @@ export function SalePadView() {
           name: i.name,
           quantity: i.quantity,
           unitPrice: Number(i.price) || 0,
-          discount: 0,
-          gstRate: 0,
+          discount: 0, // no per-item discount in SalePad cart
+          gstRate: i.itemGstRate || 0, // P0 #10: pass actual per-item GST rate from cart
           total: Number(i.total) || 0,
         })),
         discountMode,
         discountValue: discountNum,
         isGst: false,
         paymentMode,
-        type: 'retail',
+        type: mode === 'retail' ? 'retail' : 'sales', // P0 #12: dynamic type based on mode
         amountPaid,
         deliveryStatus: fulfillmentStatus,
         deliveryCharge: deliveryChargeNum,
@@ -1248,15 +1249,15 @@ export function SalePadView() {
           name: i.name,
           quantity: i.quantity,
           unitPrice: Number(i.price) || 0,
-          discount: 0,
-          gstRate: 0,
+          discount: 0, // no per-item discount in SalePad cart
+          gstRate: i.itemGstRate || 0, // P0 #10: pass actual per-item GST rate from cart
           total: Number(i.total) || 0,
         })),
         discountMode,
         discountValue: discountNum,
         isGst: false,
         paymentMode,
-        type: 'retail',
+        type: mode === 'retail' ? 'retail' : 'sales', // P0 #12: dynamic type based on mode
         amountPaid,
         deliveryCharge: deliveryChargeNum,
         // §P16-STEP3.8: Idempotency + atomic transaction creation

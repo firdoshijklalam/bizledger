@@ -58,6 +58,11 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
             // stale — Reports P&L + invoice COGS snapshots stay accurate.
             // Valuation weight counts the loose pool too (cut-open bags are
             // not free): effectiveBulkUnits = bulk + loose/conversionFactor.
+            // §GUARD: Ensure conversionFactor > 0 when retailEnabled to prevent
+            // Infinity/NaN in effectiveBulkUnits (loose / 0).
+            if ((product as any).retailEnabled && ((product as any).conversionFactor ?? 0) <= 0) {
+              throw new Error(`Product "${product.name}" has retailEnabled=true but conversionFactor <= 0; cannot receive`)
+            }
             const unitsBefore = effectiveBulkUnits(product as any)
             const newAvgPrice = computeWeightedAveragePrice({
               currentQty: unitsBefore,

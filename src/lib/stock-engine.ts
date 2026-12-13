@@ -18,6 +18,7 @@ interface StockResult {
  * Process a loose/retail sale — auto-converts bulk to loose if needed.
  * PRD Part 11 §3.1: If loose stock is 0, automatically cut 1 bag from bulk.
  * PRD Part 11 §3.2: Sequential subtraction — only cut when loose runs out.
+ * O(1) implementation using modular arithmetic instead of while loop.
  */
 export function processLooseSale(product: ProductStock, qtyRequested: number): StockResult {
   const factor = product.conversionFactor || 1
@@ -25,30 +26,26 @@ export function processLooseSale(product: ProductStock, qtyRequested: number): S
   let looseStock = product.looseStock
   let bagsCut = 0
 
-  let remaining = qtyRequested
-
   // First, use loose stock
-  if (looseStock >= remaining) {
-    looseStock -= remaining
-    remaining = 0
+  if (looseStock >= qtyRequested) {
+    looseStock -= qtyRequested
   } else {
-    remaining -= looseStock
+    const remaining = qtyRequested - looseStock
     looseStock = 0
-  }
 
-  // If still need more, cut bags from bulk (PRD Part 11 §3.1)
-  while (remaining > 0 && bulkStock > 0) {
-    // Cut 1 bag
-    bulkStock -= 1
-    bagsCut += 1
-    looseStock += factor
+    // If still need more, cut bags from bulk (PRD Part 11 §3.1)
+    // Calculate bags needed: ceil(remaining / factor)
+    const bagsNeeded = Math.ceil(remaining / factor)
+    bagsCut = Math.min(bulkStock, bagsNeeded)
+    bulkStock -= bagsCut
 
-    // Now use from loose
-    if (looseStock >= remaining) {
-      looseStock -= remaining
-      remaining = 0
-    } else {
-      remaining -= looseStock
+    // The cut bags add to looseStock, then we subtract the remaining
+    looseStock += bagsCut * factor
+    looseStock -= remaining
+
+    // If we cut all available bags but still need more, looseStock goes negative
+    // This indicates insufficient total stock — clamp to 0 (no negative stock)
+    if (looseStock < 0) {
       looseStock = 0
     }
   }
@@ -60,16 +57,18 @@ export function processLooseSale(product: ProductStock, qtyRequested: number): S
  * PRD Part 11 §4.1: Loose Overflow Rule
  * If loose stock >= conversion factor, auto-convert back to bulk.
  * E.g., 26 kg with factor 25 → 1 bag + 1 kg loose
+ * O(1) implementation using modular arithmetic instead of while loop.
  */
 export function normalizeStock(product: ProductStock): StockResult {
   const factor = product.conversionFactor || 1
   let bulkStock = product.stock
   let looseStock = product.looseStock
 
-  // While loose stock >= factor, convert to bulk
-  while (looseStock >= factor && factor > 0) {
-    looseStock -= factor
-    bulkStock += 1
+  // Convert full bags from loose to bulk using division
+  if (factor > 0 && looseStock >= factor) {
+    const fullBags = Math.floor(looseStock / factor)
+    bulkStock += fullBags
+    looseStock = looseStock % factor
   }
 
   return { bulkStock, looseStock, bagsCut: 0 }

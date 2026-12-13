@@ -139,3 +139,16 @@ export function isValidNumber(value: unknown): boolean {
   }
   return false
 }
+
+/**
+ * Round a number to 2 decimal places (financial precision).
+ * Uses Math.round to avoid floating-point artifacts.
+ *
+ * @example
+ * round2(33.333)  // 33.33
+ * round2(33.335)  // 33.34
+ * round2(100.005) // 100.01
+ */
+export function round2(v: number): number {
+  return Math.round(v * 100) / 100
+}

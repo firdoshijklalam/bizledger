@@ -318,9 +318,14 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
             // price changed after the sale. Legacy items (isRetail NULL,
             // created before the column existed) fall back to the product's
             // CURRENT retail capability flag.
-            const itemIsRetail: boolean = typeof item.isRetail === 'boolean'
-              ? item.isRetail
-              : !!(product.retailEnabled && (product as any).conversionFactor)
+            // P0 #14: Strictly respect the saved item.isRetail snapshot.
+            // Only fall back to product's retailEnabled when item.isRetail is null/undefined (legacy rows).
+            // If item.isRetail === false, it was a bulk sale — do NOT fall back.
+            const itemIsRetail: boolean = item.isRetail === true
+              ? true
+              : (item.isRetail === null || item.isRetail === undefined)
+                ? !!(product.retailEnabled && (product as any).conversionFactor)
+                : false // item.isRetail === false → bulk sale, no fallback
 
             if (itemIsRetail && (product as any).conversionFactor) {
               // Retail sale: the quantity was consumed from the loose pool
