@@ -385,6 +385,80 @@ function generateTokenAliases(token: string): string[] {
       if (/[aeiou]$/.test(en) && en.length > 3) {
         aliases.add(normalize(en.replace(/[aeiou]$/, '')))
       }
+      // §BANGLISH-CONSONANT: Add common Banglish phonetic consonant variants
+      // so users can search with "f" for "ফ" (ph), "v" for "ভ" (bh), etc.
+      const banglishConsonantVariants: Array<[RegExp, string]> = [
+        [/ph/g, 'f'],    // ফ → f (Aftab for আফতাব)
+        [/bh/g, 'v'],    // ভ → v
+        [/th/g, 't'],    // থ → t
+        [/dh/g, 'd'],    // ধ → d
+        [/ch/g, 'c'],    // চ → c
+        [/chh/g, 'ch'],  // ছ → ch
+        [/sh/g, 's'],    // শ/ষ → s
+        [/kh/g, 'k'],    // খ → k
+        [/gh/g, 'g'],    // ঘ → g
+        [/jh/g, 'j'],    // ঝ → j
+        [/rh/g, 'r'],    // ঢ় → r
+        [/ng/g, 'n'],    // ঙ/ং → n
+        [/tt/g, 't'],    // ট → t
+        [/dd/g, 'd'],    // ড → d
+        [/nn/g, 'n'],    // ণ → n
+      ]
+      for (const [pattern, replacement] of banglishConsonantVariants) {
+        if (pattern.test(en)) {
+          aliases.add(normalize(en.replace(pattern, replacement)))
+        }
+      }
+      // Also add combined variants (e.g., ph→f + o→ou)
+      const combined = en
+        .replace(/ph/g, 'f')
+        .replace(/bh/g, 'v')
+        .replace(/th/g, 't')
+        .replace(/dh/g, 'd')
+        .replace(/ch/g, 'c')
+        .replace(/sh/g, 's')
+        .replace(/kh/g, 'k')
+        .replace(/gh/g, 'g')
+        .replace(/jh/g, 'j')
+        .replace(/rh/g, 'r')
+        .replace(/ng/g, 'n')
+        .replace(/tt/g, 't')
+        .replace(/dd/g, 'd')
+        .replace(/nn/g, 'n')
+      if (combined !== en) {
+        aliases.add(normalize(combined))
+      }
+      // Drop trailing vowel for combined variants too
+      if (/[aeiou]$/.test(combined) && combined.length > 3) {
+        aliases.add(normalize(combined.replace(/[aeiou]$/, '')))
+      }
+      // §INHERENT-VOWEL-DROP: Remove inherent 'a' between consonants (Banglish style)
+      // e.g., "afatab" → "aftab", "rahim" → "rahm", "saidul" → "saidul" (no change)
+      // This matches how users actually type Banglish names.
+      // Only remove 'a' that appears AFTER a consonant and BEFORE another consonant.
+      const noInherentA = combined.replace(/([bcdfghjklmnpqrstvwxyz])a(?=[bcdfghjklmnpqrstvwxyz])/g, '$1')
+      // §HEURISTIC: If word ends with consonant and combined had 'a' before it,
+      // restore that 'a' (vowel sign 'া' → 'aa' → 'a', not inherent).
+      let noInherentAHeuristic = noInherentA
+      const lastChar = combined[combined.length - 1]
+      const isLastConsonant = /[bcdfghjklmnpqrstvwxyz]/.test(lastChar)
+      const hadABeforeLast = combined.length >= 2 && combined[combined.length - 2] === 'a'
+      if (isLastConsonant && hadABeforeLast && noInherentA.endsWith(lastChar) && !noInherentA.endsWith('a' + lastChar)) {
+        noInherentAHeuristic = noInherentA.slice(0, -1) + 'a' + lastChar
+      }
+      if (noInherentA !== combined && noInherentA.length >= 3) {
+        aliases.add(normalize(noInherentA))
+        // Also drop trailing vowel
+        if (/[aeiou]$/.test(noInherentA) && noInherentA.length > 3) {
+          aliases.add(normalize(noInherentA.replace(/[aeiou]$/, '')))
+        }
+      }
+      if (noInherentAHeuristic !== combined && noInherentAHeuristic !== noInherentA && noInherentAHeuristic.length >= 3) {
+        aliases.add(normalize(noInherentAHeuristic))
+        if (/[aeiou]$/.test(noInherentAHeuristic) && noInherentAHeuristic.length > 3) {
+          aliases.add(normalize(noInherentAHeuristic.replace(/[aeiou]$/, '')))
+        }
+      }
     }
     // Bengali vowel variants of the original token
     aliases.add(normalize(t.replace(/ি/g, 'ে')))
