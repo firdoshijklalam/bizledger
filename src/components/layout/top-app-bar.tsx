@@ -90,6 +90,9 @@ export function TopAppBar() {
 
   const titleKey = VIEW_TITLES[activeView] || 'app.name'
 
+  // Debug: log render value
+  console.error('[TopAppBar] RENDER unreadTotal:', unreadTotal)
+
   return (
     <header className="sticky top-0 z-30 h-14 ios-glass">
       <div className="flex items-center justify-between h-full px-3 sm:px-4">
