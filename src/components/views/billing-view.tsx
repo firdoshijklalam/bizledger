@@ -34,12 +34,14 @@ const isOverdue = (inv: Invoice): boolean => {
   const created = new Date(inv.createdAt)
   // P0 #13: Use IST (Asia/Kolkata) date-only comparison instead of UTC Date.now()
   // to match merchant's local midnight for overdue calculation.
-  const nowIST = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }))
-  const createdIST = new Date(created.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }))
-  // Strip time components for date-only comparison
-  nowIST.setHours(0, 0, 0, 0)
-  createdIST.setHours(0, 0, 0, 0)
-  const daysSince = (nowIST.getTime() - createdIST.getTime()) / 86400000
+  // IST_OFFSET_MS = 5.5 hours = 19800000 ms (UTC+5:30)
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+  const nowIST = new Date(Date.now() + IST_OFFSET_MS)
+  const createdIST = new Date(created.getTime() + IST_OFFSET_MS)
+  // Strip time components for date-only comparison (using UTC date components of IST time)
+  const nowDate = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), nowIST.getUTCDate()))
+  const createdDate = new Date(Date.UTC(createdIST.getUTCFullYear(), createdIST.getUTCMonth(), createdIST.getUTCDate()))
+  const daysSince = (nowDate.getTime() - createdDate.getTime()) / 86400000
   return daysSince > 30 && inv.amountDue > 0
 }
 

@@ -53,11 +53,27 @@ export async function POST(req: NextRequest) {
     const business = await getCurrentBusiness()
     if (!business) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 
-    // §INPUT-VALIDATION: Amount must be a positive number
-    const amount = Number(body.amount)
-    if (isNaN(amount) || amount <= 0) {
-      return NextResponse.json({ error: 'Amount must be a positive number' }, { status: 400 })
+    // §INPUT-VALIDATION: Amount must be a positive number (strict parsing)
+    // Reject: "1.5.5" (partial parse), " " (whitespace), "abc" (NaN), negative, 0, > 100_000_000
+    // Accept: "100.50" (string), 100.5 (number), 100 (integer)
+    const rawAmount = body.amount
+    const trimmedAmount = typeof rawAmount === 'string' ? rawAmount.trim() : ''
+    if (typeof rawAmount === 'number') {
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 100_000_000) {
+        return NextResponse.json({ error: 'Amount must be a positive number ≤ 100,000,000' }, { status: 400 })
+      }
+    } else if (typeof rawAmount === 'string') {
+      if (!/^\d+(\.\d+)?$/.test(trimmedAmount)) {
+        return NextResponse.json({ error: 'Amount must be a valid positive number (e.g., "100.50")' }, { status: 400 })
+      }
+      const amount = Number(trimmedAmount)
+      if (amount <= 0 || amount > 100_000_000) {
+        return NextResponse.json({ error: 'Amount must be a positive number ≤ 100,000,000' }, { status: 400 })
+      }
+    } else {
+      return NextResponse.json({ error: 'Amount is required and must be a number or numeric string' }, { status: 400 })
     }
+    const amount = typeof rawAmount === 'number' ? rawAmount : Number(trimmedAmount)
     // §VALIDATION: Type must be credit or debit
     if (body.type !== 'credit' && body.type !== 'debit' && body.type !== 'sale') {
       return NextResponse.json({ error: 'Type must be credit, debit, or sale' }, { status: 400 })
@@ -119,26 +135,6 @@ export async function POST(req: NextRequest) {
       })
       if (party) {
         partyExists = true
-        // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT for khata entries — a
-        // DEBIT is the khata operation that RAISES what the party owes us
-        // (udhaar / goods given), so it is guarded like a credit sale. A debit
-        // that merely settles a supplier payable (balance stays ≤ 0) passes
-        // naturally via the formula. creditLimit == null → no limit;
-        // creditLimit == 0 → any new exposure blocked. body.overrideCreditLimit
-        // === true lets the merchant force the entry (Vyapar-style override).
-        if (body.type === 'debit') {
-          const debitCheck = checkCreditLimitExposure({
-            currentBalance: party.balance.toNumber(),
-            additionalExposure: amount,
-            creditLimit: party.creditLimit?.toNumber() ?? null,
-          })
-          if (debitCheck.blocked && body.overrideCreditLimit !== true) {
-            return NextResponse.json(
-              { error: creditLimitErrorMessage({ partyName: party.name, operation: 'this debit entry' }, debitCheck, amount) },
-              { status: 400 }
-            )
-          }
-        }
         // §P16-STEP2: Classify subtype based on party type + balance + transaction type.
         const partyType = party.type // 'customer' | 'supplier' | 'both'
         const balanceBefore = party.balance.toNumber() // +ve = receivable, -ve = payable
@@ -186,6 +182,8 @@ export async function POST(req: NextRequest) {
         // failure between the two could leave an orphaned balance update (party
         // balance changed but no transaction record exists). Now both succeed or
         // both roll back — atomicity preserved.
+        // §PHASE-B/HIGH-1.2: CREDIT LIMIT ENFORCEMENT — moved INSIDE the transaction
+        // to eliminate race condition between check and balance update.
         const result = await db.$transaction(async (tx) => {
           // Atomically update balance
           const updated = await tx.party.update({
@@ -199,6 +197,28 @@ export async function POST(req: NextRequest) {
             },
             select: { balance: true },
           })
+
+          // §PHASE-B/HIGH-1.2: Credit limit check for DEBIT entries (raises receivable exposure)
+          // Uses fresh balance from the updated party row — atomic with the balance update.
+          if (body.type === 'debit') {
+            const freshParty = await tx.party.findFirst({
+              where: { id: partyId, businessId: business.id },
+              select: { name: true, balance: true, creditLimit: true },
+            })
+            if (freshParty) {
+              const debitCheck = checkCreditLimitExposure({
+                currentBalance: freshParty.balance.toNumber(),
+                additionalExposure: amount,
+                creditLimit: freshParty.creditLimit?.toNumber() ?? null,
+              })
+              if (debitCheck.blocked && body.overrideCreditLimit !== true) {
+                throw new Error(
+                  creditLimitErrorMessage({ partyName: freshParty.name, operation: 'this debit entry' }, debitCheck, amount)
+                )
+              }
+            }
+          }
+
           // §P16-STEP1-D: Create the transaction record INSIDE the same transaction
           // so it commits atomically with the balance update. If either fails,
           // both roll back — no orphan records.

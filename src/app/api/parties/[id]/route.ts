@@ -90,6 +90,16 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       ? JSON.stringify(generateSearchTags(body.name || ''))
       : undefined
     
+    // P0 #2: Credit limit tri-state with trim — handle undefined (no change), null/"" (clear), 0 (block), >0 (limit)
+    const rawCreditLimit = body.creditLimit
+    const trimmedCreditLimit = typeof rawCreditLimit === 'string' ? rawCreditLimit.trim() : rawCreditLimit
+    const creditLimitValue =
+      trimmedCreditLimit === undefined
+        ? undefined
+        : trimmedCreditLimit === null || trimmedCreditLimit === ''
+          ? null
+          : Number(trimmedCreditLimit)
+    
     // §GRADE-CHANGE-NOTIFICATION: Detect grade change and create notification
     const gradeChanged = body.qualityGrade !== undefined && body.qualityGrade !== existing.qualityGrade
     const oldGrade = existing.qualityGrade
@@ -108,12 +118,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         //               creditLimit silently WIPED it to null)
         //   null/""  → clear the limit
         //   0        → explicit zero-credit limit (blocks all credit sales)
-        creditLimit:
-          body.creditLimit === undefined
-            ? undefined
-            : body.creditLimit === null || body.creditLimit === ''
-              ? null
-              : Number(body.creditLimit),
+        creditLimit: creditLimitValue,
         address: body.address,
         gstin: body.gstin,
         notes: body.notes,
@@ -163,8 +168,36 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
     const businessId = await getBusinessId()
     if (!businessId) return NextResponse.json({ error: 'No business' }, { status: 400 })
 
-    const existing = await db.party.findFirst({ where: { id, businessId } })
+    const existing = await db.party.findFirst({
+      where: { id, businessId },
+      include: {
+        invoices: { select: { id: true }, take: 1 },
+        transactions: { select: { id: true }, take: 1 },
+      },
+    })
     if (!existing) return NextResponse.json({ error: 'Not found in your business' }, { status: 404 })
+
+    // Critical P1 Safety: Block delete if party has financial history or non-zero balance
+    // to prevent orphaning invoices/transactions and data integrity violations.
+    if (existing.invoices.length > 0) {
+      return NextResponse.json(
+        { error: 'Cannot delete party: has existing invoices. Archive instead.' },
+        { status: 400 }
+      )
+    }
+    if (existing.transactions.length > 0) {
+      return NextResponse.json(
+        { error: 'Cannot delete party: has existing transactions. Archive instead.' },
+        { status: 400 }
+      )
+    }
+    // existing.balance is Prisma Decimal — use toNumber() for comparison
+    if (existing.balance.toNumber() !== 0) {
+      return NextResponse.json(
+        { error: 'Cannot delete party: non-zero balance. Settle up first.' },
+        { status: 400 }
+      )
+    }
 
     await db.party.delete({ where: { id } })
     return NextResponse.json({ ok: true })

@@ -8,6 +8,7 @@
 
 import { db } from '@/lib/db'
 import type { QualityGrade } from '@/lib/types'
+import { round2 } from '@/lib/numeric'
 
 // §PHASE-B/HIGH-1.3 (MEDIUM-1.4/1.5): shared invoice-filter + payment-speed
 // helpers. Exported PURE so the grading semantics are unit-testable without
@@ -47,23 +48,52 @@ export function filterGradeableSaleInvoices<T extends { status: string; type: st
  *
  *   - Only status === 'paid' invoices contribute (unpaid/partial have no
  *     payment date — they are measured by the outstanding-ratio signal).
- *   - paidAt present  → exact days (createdAt → paidAt).
- *   - paidAt NULL (legacy rows created before the column) → ONE-TIME
- *     approximation using updatedAt (last row modification) instead of the
- *     OLD Date.now() proxy, which inflated the average on EVERY recalc and
- *     made payment speed drift worse the longer the shop ran.
+ *   - paidAt present  → exact days (createdAt → paidAt) using IST date-only boundary.
+ *   - paidAt NULL (legacy rows created before the column) → fallback to updatedAt
+ *     ONLY if status === 'paid' AND updatedAt > createdAt (some modification
+ *     happened that might be payment-related). Otherwise assume paid same day
+ *     (createdAt) to avoid inflation from non-payment edits (grade recalc,
+ *     note add, etc.).
  *   - Returns null when no paid invoices exist ("no data" — graded as the
  *     neutral mid-score by scoreToGrade).
+ *   - P0 #10: Uses IST (Asia/Kolkata) date-only comparison for day boundaries
+ *     to match merchant's local midnight, not UTC midnight.
+ *   - P1 #21: Stricter fallback to avoid inflation from non-payment edits.
+ *   - IST_OFFSET_MS = 5.5 hours = 19800000 ms (UTC+5:30)
  */
 export function computeAvgPaymentDays(invoices: GradeInvoiceLite[]): number | null {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000 // 19800000 ms
+  
   const paidInvoices = invoices.filter((i) => i.status === 'paid')
   if (paidInvoices.length === 0) return null
   const totalDays = paidInvoices.reduce((s, inv) => {
-    const created = new Date(inv.createdAt).getTime()
+    const created = new Date(inv.createdAt)
     const paidAtMs = inv.paidAt != null ? new Date(inv.paidAt).getTime() : null
     const updatedAtMs = inv.updatedAt != null ? new Date(inv.updatedAt).getTime() : null
-    const paidMs = paidAtMs ?? updatedAtMs ?? created
-    return s + Math.max(0, (paidMs - created) / 86400000)
+
+    // P1 #21: Stricter fallback — only use updatedAt if it's a paid invoice
+    // AND updatedAt > createdAt (some modification happened that might be payment).
+    // Otherwise assume paid same day (createdAt).
+    let paidMs: number
+    if (paidAtMs != null) {
+      paidMs = paidAtMs
+    } else if (inv.status === 'paid' && updatedAtMs != null && updatedAtMs > created.getTime()) {
+      paidMs = updatedAtMs
+    } else {
+      paidMs = created.getTime()
+    }
+
+    // P0 #10: IST date-only comparison for day boundaries
+    // Convert UTC timestamps to IST by adding offset, then extract date components
+    const createdIST = new Date(created.getTime() + IST_OFFSET_MS)
+    const paidIST = new Date(paidMs + IST_OFFSET_MS)
+    
+    // Get date components in IST (year, month, date)
+    const createdDate = new Date(Date.UTC(createdIST.getUTCFullYear(), createdIST.getUTCMonth(), createdIST.getUTCDate()))
+    const paidDate = new Date(Date.UTC(paidIST.getUTCFullYear(), paidIST.getUTCMonth(), paidIST.getUTCDate()))
+    
+    const daysDiff = Math.max(0, (paidDate.getTime() - createdDate.getTime()) / 86400000)
+    return s + daysDiff
   }, 0)
   return totalDays / paidInvoices.length
 }
@@ -98,13 +128,17 @@ function scoreToGrade(paymentDays: number | null, outRatio: number, discountPct:
     }
   }
 
+  // P0 #11: Apply round2 to paymentDays before threshold comparison
+  // to avoid float precision issues at boundaries (e.g., 6.999999 vs 7.000001)
+  const roundedPaymentDays = paymentDays != null ? round2(paymentDays) : null
+
   // Score each signal 0..5 (5 = best = A, 0 = worst = E)
   const speedScore = (() => {
-    if (paymentDays == null) return 3
-    if (paymentDays < 7) return 5
-    if (paymentDays <= 15) return 4
-    if (paymentDays <= 30) return 3
-    if (paymentDays <= 60) return 2
+    if (roundedPaymentDays == null) return 3
+    if (roundedPaymentDays < 7) return 5
+    if (roundedPaymentDays <= 15) return 4
+    if (roundedPaymentDays <= 30) return 3
+    if (roundedPaymentDays <= 60) return 2
     return 1
   })()
 
@@ -175,7 +209,12 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
     }
   }
 
-  const txCount = party.transactions.length
+  // P1 #20: Filter transactions to only customer-relevant ones (credit/debit with customer/both)
+  // Supplier-only transactions (debit to supplier) should not inflate customer grade count
+  const customerTransactions = party.transactions.filter(
+    (t) => (t.type === 'credit' || t.type === 'debit') && (party.type === 'customer' || party.type === 'both')
+  )
+  const txCount = customerTransactions.length
 
   // §MEDIUM-1.4/1.5 + HIGH-1.3: grading considers only REAL, non-void SALE
   // invoices (sales/retail) — void (contra-reversed), purchase (supplier
@@ -187,11 +226,17 @@ export async function recalculatePartyGrade(partyId: string): Promise<GradeResul
   // authoritative full-payment stamp). Legacy rows without paidAt fall back
   // to updatedAt — see computeAvgPaymentDays for why that replaced the old
   // Date.now() proxy.
+  // P1 #21: Only fallback to updatedAt if status === 'paid' AND updatedAt > createdAt
+  // (some modification happened that might be payment-related). Otherwise use createdAt
+  // (assume paid same day) to avoid inflation from non-payment edits.
   const avgPaymentDays = computeAvgPaymentDays(saleInvoices)
 
   // Outstanding ratio: |balance| / lifetime SALES volume (excludes void,
   // purchase, challan invoices — they never were customer sales)
-  const lifetimeTotal = saleInvoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.abs(party.openingBalance.toNumber())
+  // P0 #9: Use max(0, openingBalance) to exclude supplier payable (negative opening balance)
+  // from inflating lifetimeTotal and artificially improving customer's grade.
+  // Guard lifetimeTotal <= 0 against division by zero.
+  const lifetimeTotal = saleInvoices.reduce((s, i) => s + i.grandTotal.toNumber(), 0) + Math.max(0, party.openingBalance.toNumber())
   const outstandingRatio = lifetimeTotal > 0 ? Math.abs(party.balance.toNumber()) / lifetimeTotal : 0
 
   // Avg discount % across gradeable sale invoices only

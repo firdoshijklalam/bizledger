@@ -5,6 +5,7 @@ import { apiError } from '@/lib/api-error'
 import { serializeDecimals } from '@/lib/decimal-serializer'
 import { processOutboxRowForInvoice } from '@/lib/reward-outbox'
 import { checkCreditLimitExposure, creditLimitErrorMessage } from '@/lib/credit-limit'
+import { processLooseSale, type ProductStock } from '@/lib/stock-engine'
 
 /**
  * PATCH /api/customer-orders/[id]/status — update order status.
@@ -161,18 +162,35 @@ async function syncCompletedOrder(order: any, businessId: string) {
       for (const item of items) {
         const product = await tx.product.findFirst({
           where: { id: item.productId, businessId },
-          select: { id: true, stock: true, looseStock: true },
+          select: { id: true, stock: true, looseStock: true, retailEnabled: true, conversionFactor: true, retailUnit: true },
         })
         if (product) {
-          const bulkDecrement = Math.min(item.quantity, product.stock)
-          const looseDecrement = item.quantity - bulkDecrement
-          await tx.product.update({
-            where: { id: item.productId },
-            data: {
-              stock: { decrement: bulkDecrement },
-              ...(looseDecrement > 0 ? { looseStock: { decrement: looseDecrement } } : {}),
-            },
-          })
+          // P0 #7: Use processLooseSale for retail products to maintain loose stock invariant
+          const isRetailProduct = (product as any).retailEnabled && (product as any).conversionFactor
+          if (isRetailProduct) {
+            const productStock: ProductStock = {
+              stock: product.stock,
+              looseStock: (product as any).looseStock || 0,
+              conversionFactor: (product as any).conversionFactor,
+              retailUnit: (product as any).retailUnit || null,
+            }
+            const { bulkStock, looseStock } = processLooseSale(productStock, item.quantity)
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { stock: bulkStock, looseStock },
+            })
+          } else {
+            // Bulk product — simple stock decrement
+            const bulkDecrement = Math.min(item.quantity, product.stock)
+            const looseDecrement = item.quantity - bulkDecrement
+            await tx.product.update({
+              where: { id: item.productId },
+              data: {
+                stock: { decrement: bulkDecrement },
+                ...(looseDecrement > 0 ? { looseStock: { decrement: looseDecrement } } : {}),
+              },
+            })
+          }
         }
       }
     }

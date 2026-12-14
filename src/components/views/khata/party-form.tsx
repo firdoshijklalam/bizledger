@@ -87,6 +87,7 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
     try {
       const balance = Number(openingBalance) || 0
       const signedBalance = balanceType === 'payable' ? -balance : balance
+      const trimmedCreditLimit = creditLimit.trim()
       const payload = {
         name: name.trim(),
         phone: phone.trim(),
@@ -95,8 +96,8 @@ export function PartyForm({ open, onOpenChange, partyId, onSuccess, initialType 
         openingBalance: signedBalance,
         balance: signedBalance,
         // §PHASE-B/MEDIUM-1.6: send 0 when the merchant typed 0 (explicit
-        // zero-credit limit); only empty input means "no limit" (null).
-        creditLimit: creditLimit === '' ? null : Number(creditLimit),
+        // zero-credit limit); only empty/whitespace input means "no limit" (null).
+        creditLimit: trimmedCreditLimit === '' ? null : Number(trimmedCreditLimit),
         address: address.trim(),
         gstin: gstin.trim(),
         notes: notes.trim(),

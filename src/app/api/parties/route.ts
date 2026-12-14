@@ -79,36 +79,52 @@ export async function POST(req: NextRequest) {
     if (!body.name || typeof body.name !== 'string' || body.name.trim().length === 0) {
       return NextResponse.json({ error: 'Party name is required' }, { status: 400 })
     }
-    const openingBalance = Number(body.openingBalance) || 0
-    // §GUARD: Reject negative opening balance
-    if (openingBalance < 0) return NextResponse.json({ error: 'Opening balance cannot be negative' }, { status: 400 })
+    // P0 #1: Allow negative opening balance for supplier/both types (payable/advance)
+    // Per Phase-A signed-balance convention: +ve = receivable (customer owes us), -ve = payable (we owe supplier)
+    const rawOpeningBalance = body.openingBalance
+    const openingBalance = rawOpeningBalance === undefined || rawOpeningBalance === null || rawOpeningBalance === ''
+      ? 0
+      : Number(rawOpeningBalance)
+    if (!Number.isFinite(openingBalance)) {
+      return NextResponse.json({ error: 'Opening balance must be a valid number' }, { status: 400 })
+    }
+    // Reject negative opening balance ONLY for customer type
+    // Suppliers/both can have negative (payable) or positive (advance we hold)
+    const partyType = body.type || 'customer'
+    if (partyType === 'customer' && openingBalance < 0) {
+      return NextResponse.json({ error: 'Customer opening balance cannot be negative' }, { status: 400 })
+    }
 
     // §3: Auto-generate phonetic search tags from the party name
     const searchTags = JSON.stringify(generateSearchTags(body.name || ''))
-
-    const party = await db.party.create({
-      data: {
-        businessId: business.id,
-        name: body.name.trim(),
-        phone: body.phone || null,
-        type: body.type || 'customer',
-        balance: openingBalance,
-        openingBalance,
-        qualityGrade: body.qualityGrade || 'B',
         // §PHASE-B/MEDIUM-1.6: tri-state creditLimit — 0 means "no credit
         // allowed" and must NOT be coerced to null (= unlimited). Only map
-        // null/undefined/"" to null (limit cleared).
-        creditLimit:
-          body.creditLimit === undefined || body.creditLimit === null || body.creditLimit === ''
+        // null/undefined/"" (after trim) to null (limit cleared).
+        // Trim FIRST, then check empty, then parse number.
+        const rawCreditLimit = body.creditLimit
+        const trimmedCreditLimit = typeof rawCreditLimit === 'string' ? rawCreditLimit.trim() : rawCreditLimit
+        const creditLimitValue =
+          trimmedCreditLimit === undefined || trimmedCreditLimit === null || trimmedCreditLimit === ''
             ? null
-            : Number(body.creditLimit),
-        address: body.address || null,
-        gstin: body.gstin || null,
-        notes: body.notes || null,
-        searchTags,
-      },
-    })
-    return NextResponse.json(serializeDecimals(party))
+            : Number(trimmedCreditLimit)
+
+        const party = await db.party.create({
+          data: {
+            businessId: business.id,
+            name: body.name.trim(),
+            phone: body.phone || null,
+            type: body.type || 'customer',
+            balance: openingBalance,
+            openingBalance,
+            qualityGrade: body.qualityGrade || 'B',
+            creditLimit: creditLimitValue,
+            address: body.address || null,
+            gstin: body.gstin || null,
+            notes: body.notes || null,
+            searchTags,
+          },
+        })
+        return NextResponse.json(serializeDecimals(party))
   } catch (e) {
     return apiError(e, "Failed to create party")
   }

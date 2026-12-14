@@ -31,8 +31,26 @@ export function TransactionForm({ open, onOpenChange, party }: Props) {
   const [saving, setSaving] = useState(false)
 
   const handleSave = async () => {
-    const amt = Number(amount)
-    if (!amt || amt <= 0) {
+    const rawAmount = amount
+    const trimmedAmount = typeof rawAmount === 'string' ? rawAmount.trim() : ''
+    let amt: number
+    if (typeof rawAmount === 'number') {
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 100_000_000) {
+        toast.error('Amount must be a positive number ≤ 100,000,000')
+        return
+      }
+      amt = rawAmount
+    } else if (typeof rawAmount === 'string') {
+      if (!/^\d+(\.\d+)?$/.test(trimmedAmount)) {
+        toast.error('Enter a valid amount (e.g., "100.50")')
+        return
+      }
+      amt = Number(trimmedAmount)
+      if (amt <= 0 || amt > 100_000_000) {
+        toast.error('Amount must be a positive number ≤ 100,000,000')
+        return
+      }
+    } else {
       toast.error('Enter a valid amount')
       return
     }
