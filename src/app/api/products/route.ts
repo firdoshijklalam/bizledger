@@ -88,7 +88,12 @@ export async function POST(req: NextRequest) {
     if (purchasePrice < 0) return NextResponse.json({ error: 'Purchase price cannot be negative' }, { status: 400 })
     if (salePrice < 0) return NextResponse.json({ error: 'Sale price cannot be negative' }, { status: 400 })
     if (stock < 0) return NextResponse.json({ error: 'Stock cannot be negative' }, { status: 400 })
-    if (gstRate < 0 || gstRate > 100) return NextResponse.json({ error: 'GST rate must be between 0 and 100' }, { status: 400 })
+    if (gstRate < 0 || gstRate > 40) return NextResponse.json({ error: 'GST rate must be between 0 and 40' }, { status: 400 })
+    // P0 #35: GST rate allowed values — accept standard Indian slabs + common rates, reject nonsensical values
+    const standardGstRates = [0, 0.25, 3, 5, 12, 18, 28, 40]
+    if (!standardGstRates.includes(gstRate) && !Number.isInteger(gstRate)) {
+      return NextResponse.json({ error: 'GST rate must be a standard rate (0, 0.25, 3, 5, 12, 18, 28, 40) or integer value' }, { status: 400 })
+    }
 
     // §PRODUCT-FEEDBACK-DELAY: optional per-product override (1–168 integer
     // hours, same bounds as the global AppSettings value). null/''/0/omitted

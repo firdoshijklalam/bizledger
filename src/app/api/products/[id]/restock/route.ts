@@ -19,18 +19,37 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     const { id } = await params
     const body = await req.json()
-    const addQty = Number(body.quantity)
-    if (!addQty || addQty <= 0) {
-      return NextResponse.json({ error: 'Invalid quantity' }, { status: 400 })
+
+    // P0 #36: Strict quantity validation — accept valid JSON numbers (10.5) and strict numeric strings ("10.50"), reject "1.5.5", <=0, NaN
+    const rawQty = body.quantity
+    let addQty: number
+    if (typeof rawQty === 'number') {
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        return NextResponse.json({ error: 'Quantity must be a positive finite number' }, { status: 400 })
+      }
+      addQty = rawQty
+    } else if (typeof rawQty === 'string') {
+      const trimmed = rawQty.trim()
+      if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+        return NextResponse.json({ error: 'Quantity must be a valid positive number (e.g., "10" or "10.50")' }, { status: 400 })
+      }
+      addQty = Number(trimmed)
+      if (addQty <= 0 || addQty > 100_000_000) {
+        return NextResponse.json({ error: 'Quantity must be between 1 and 100,000,000' }, { status: 400 })
+      }
+    } else {
+      return NextResponse.json({ error: 'Quantity is required' }, { status: 400 })
     }
+
     // §PHASE-B/HIGH-3.2: OPTIONAL per-unit purchase price for the incoming
     // goods. When provided (> 0), the product's purchasePrice becomes the
     // moving WEIGHTED AVERAGE of what is on hand vs what is arriving — so
     // P&L / COGS keep tracking the real blended cost. Omitted → stock-only
     // increment, price untouched (backward compatible).
+    // P0 #14: Trim before parsing to avoid " " → 0 silent ignore
     const rawPrice = body.purchasePrice
     const incomingPrice: number | null =
-      rawPrice === undefined || rawPrice === null || rawPrice === '' ? null : Number(rawPrice)
+      rawPrice === undefined || rawPrice === null || String(rawPrice).trim() === '' ? null : Number(String(rawPrice).trim())
     if (incomingPrice !== null && (!Number.isFinite(incomingPrice) || incomingPrice < 0)) {
       return NextResponse.json({ error: 'Invalid purchasePrice: must be a non-negative number' }, { status: 400 })
     }

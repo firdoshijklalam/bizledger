@@ -329,6 +329,31 @@ export function ProductForm({ open, onOpenChange, productId }: Props) {
       toast.error('Feedback delay must be an integer between 1 and 168 hours')
       return
     }
+    // P0 #12: Validate conversionFactor > 0 when retailEnabled
+    if (retailEnabled) {
+      const cf = Number(conversionFactor)
+      if (!conversionFactor.trim() || !Number.isFinite(cf) || cf <= 0) {
+        toast.error('Conversion factor must be a positive number when retail is enabled')
+        return
+      }
+      if (!Number.isInteger(cf)) {
+        toast.error('Conversion factor must be a whole number (e.g., 25 for 25 kg per bag)')
+        return
+      }
+      // P0 #13: Validate looseStock >= 0
+      const ls = Number(looseStock)
+      if (looseStock.trim() && (!Number.isFinite(ls) || ls < 0)) {
+        toast.error('Loose stock cannot be negative')
+        return
+      }
+    }
+    // P0 #35: GST rate validation (client-side mirror of server)
+    const gst = Number(gstRate)
+    const standardGstRates = [0, 0.25, 3, 5, 12, 18, 28, 40]
+    if (!Number.isFinite(gst) || gst < 0 || gst > 40 || (!standardGstRates.includes(gst) && !Number.isInteger(gst))) {
+      toast.error('GST rate must be a standard rate (0, 0.25, 3, 5, 12, 18, 28, 40) or integer value')
+      return
+    }
     // PRD Part 32 §1.4: Inventory Price Modification gate
     // Gate only when EDITING an existing product's purchase price or bulk stock
     if (isEditingExisting && gateInventoryPriceEnabled) {

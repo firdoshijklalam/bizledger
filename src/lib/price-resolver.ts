@@ -196,11 +196,13 @@ export async function resolveCatalogPrice(
  * §MULTI-PRICE: Returns ALL three price fields for each product so the
  * caller (sale-pad-view) can pick the right one based on the sale mode
  * (retail/wholesale/full) without re-fetching.
+ * Optional `mode` parameter allows callers to specify retail/wholesale/mrp mode.
  */
 export async function resolveProductPricesBatch(
   productIdsWithFallback: Array<{ productId: string; fallback: number }>,
   buyerId: string | null | undefined,
   buyerGroup: string | null | undefined,
+  mode?: PriceMode,
 ): Promise<Map<string, ResolvedPrice>> {
   const result = new Map<string, ResolvedPrice>()
   if (productIdsWithFallback.length === 0) return result
@@ -221,9 +223,10 @@ export async function resolveProductPricesBatch(
   for (const { productId, fallback } of productIdsWithFallback) {
     const bp = buyerMap.get(productId)
     if (bp) {
+      // Use getPriceForMode logic for the selected mode
+      const price = getPriceForMode(bp, mode)
       result.set(productId, {
-        // §MULTI-PRICE: Return the full record so the caller can pick the right field
-        price: (bp.customSalePrice ?? bp.customWholesalePrice ?? bp.customPrice).toNumber(),
+        price: price ?? fallback,
         source: 'buyer',
         customPriceId: bp.id,
         customPrices: {
@@ -240,8 +243,9 @@ export async function resolveProductPricesBatch(
     }
     const gp = groupMap.get(productId)
     if (gp) {
+      const price = getPriceForMode(gp, mode)
       result.set(productId, {
-        price: (gp.customSalePrice ?? gp.customWholesalePrice ?? gp.customPrice).toNumber(),
+        price: price ?? fallback,
         source: 'group',
         customPriceId: gp.id,
         customPrices: {

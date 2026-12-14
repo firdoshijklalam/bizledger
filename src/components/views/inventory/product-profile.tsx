@@ -88,7 +88,9 @@ export function ProductProfile({ productId }: { productId: string }) {
     }
     // §PHASE-B/HIGH-3.2: send the price only when the merchant typed one —
     // empty input keeps the old behaviour (stock-only increment).
-    const priceNum = restockPrice === '' ? null : Number(restockPrice)
+    // P0 #14: Trim before parsing to avoid " " → 0 silent ignore
+    const trimmedPrice = restockPrice.trim()
+    const priceNum = trimmedPrice === '' ? null : Number(trimmedPrice)
     if (priceNum !== null && (!Number.isFinite(priceNum) || priceNum < 0)) {
       toast.error('Enter a valid purchase price')
       return
@@ -188,9 +190,23 @@ export function ProductProfile({ productId }: { productId: string }) {
       <div className="grid grid-cols-2 gap-3">
         <IOSCard className="p-4 text-center">
           <Boxes className="w-5 h-5 text-primary mx-auto mb-1" />
-          <p className="text-[10px] text-muted-foreground uppercase">Current Stock</p>
-          <p className={`text-lg font-bold tabular ${isLow ? 'text-orange-600' : ''}`}>{product.stock}</p>
-          <p className="text-[10px] text-muted-foreground">{product.unit}</p>
+          <p className="text-[10px] text-muted-foreground uppercase">{t('prod.currentStock')}</p>
+          {product.retailEnabled && product.conversionFactor && product.conversionFactor > 0 ? (
+            <>
+              <p className="text-lg font-bold tabular">
+                {product.stock} {product.unit} + {product.looseStock || 0} {product.retailUnit}
+              </p>
+              <p className="text-[10px] text-muted-foreground">
+                {t('prod.totalEquivalent').replace('{unit}', product.unit).replace('{factor}', String(product.conversionFactor)).replace('{sub}', product.retailUnit || '—')}
+                {' '}(~{(product.stock + (product.looseStock || 0) / product.conversionFactor).toFixed(2)} {product.unit})
+              </p>
+            </>
+          ) : (
+            <>
+              <p className={`text-lg font-bold tabular ${isLow ? 'text-orange-600' : ''}`}>{product.stock}</p>
+              <p className="text-[10px] text-muted-foreground">{product.unit}</p>
+            </>
+          )}
         </IOSCard>
         <IOSCard className="p-4 text-center">
           <Tag className="w-5 h-5 text-primary mx-auto mb-1" />

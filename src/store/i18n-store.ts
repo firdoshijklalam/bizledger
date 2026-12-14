@@ -420,6 +420,8 @@ const en: Dict = {
   'prod.aiFilled': 'AI auto-filled the fields — every box is editable.',
   'prod.aiSimulated': 'simulated',
   'prod.supplierName': 'Supplier',
+  'prod.currentStock': 'Current Stock',
+  'prod.totalEquivalent': 'Total equivalent: 1 {unit} = {factor} {sub} → {total} {unit}',
   // Common states
   'common.back': 'Back',
   'common.loadFailed': 'Could not load data',
@@ -953,6 +955,8 @@ const bn: Dict = {
   'prod.aiFilled': 'AI ফিল্ডগুলো অটো-ফিল করেছে — প্রতিটি বক্স এডিটেবল।',
   'prod.aiSimulated': 'সিমুলেটেড',
   'prod.supplierName': 'সাপ্লায়ারের নাম (Supplier)',
+  'prod.currentStock': 'বর্তমান স্টক',
+  'prod.totalEquivalent': 'মোট সমতুল্য: ১ {unit} = {factor} {sub} → {total} {unit}',
   // Common states
   'common.back': 'পিছনে',
   'common.loadFailed': 'ডেটা লোড করা যায়নি',
@@ -1484,6 +1488,8 @@ const hi: Dict = {
   'prod.aiFilled': 'AI ने फ़ील्ड भर दिए — हर बॉक्स संपादित कर सकते हैं।',
   'prod.aiSimulated': 'सिमुलेटेड',
   'prod.supplierName': 'आपूर्तिकर्ता (Supplier)',
+  'prod.currentStock': 'वर्तमान स्टॉक',
+  'prod.totalEquivalent': 'कुल समतुल्य: १ {unit} = {factor} {sub} → {total} {unit}',
   // Common states
   'common.back': 'पीछे',
   'common.loadFailed': 'डेटा लोड नहीं हो सका',

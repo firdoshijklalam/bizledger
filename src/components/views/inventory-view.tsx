@@ -157,7 +157,14 @@ export function InventoryView() {
   const filtered = useMemo(() => {
     let list = phoneticFiltered
     if (inventoryFilter === 'low-stock') {
-      list = list.filter((p) => p.stock <= p.lowStockThreshold)
+      // P1: For retail products, check total equivalent stock (bulk + loose/conversionFactor)
+      list = list.filter((p) => {
+        if (p.retailEnabled && p.conversionFactor && p.conversionFactor > 0) {
+          const totalBulkEquivalent = p.stock + (p.looseStock || 0) / p.conversionFactor
+          return totalBulkEquivalent <= p.lowStockThreshold
+        }
+        return p.stock <= p.lowStockThreshold
+      })
     }
     if (activeCategory !== 'All') {
       list = list.filter((p) => p.category === activeCategory)
@@ -182,7 +189,14 @@ export function InventoryView() {
     if (!products) return { total: 0, lowStock: 0, value: 0 }
     return {
       total: products.length,
-      lowStock: products.filter((p) => p.stock <= p.lowStockThreshold).length,
+      // P1: For retail products, check total equivalent stock (bulk + loose/conversionFactor)
+      lowStock: products.filter((p) => {
+        if (p.retailEnabled && p.conversionFactor && p.conversionFactor > 0) {
+          const totalBulkEquivalent = p.stock + (p.looseStock || 0) / p.conversionFactor
+          return totalBulkEquivalent <= p.lowStockThreshold
+        }
+        return p.stock <= p.lowStockThreshold
+      }).length,
       // §FRONTEND-NUMERIC-FIX: purchasePrice may arrive as string from /api/products;
       // coerce via toNumber() to prevent string concatenation in stock value sum.
       value: products.reduce((s, p) => s + toNumber(p.stock) * toNumber(p.purchasePrice), 0),

@@ -62,10 +62,19 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     const salePrice = body.salePrice !== undefined ? Number(body.salePrice) : existing.salePrice.toNumber()
     const stock = body.stock !== undefined ? Number(body.stock) : existing.stock
     const gstRate = body.gstRate !== undefined ? Number(body.gstRate) : existing.gstRate
+    const looseStock = body.looseStock !== undefined ? Number(body.looseStock) : (existing as any).looseStock ?? 0
+    const lowStockThreshold = body.lowStockThreshold !== undefined ? Number(body.lowStockThreshold) : existing.lowStockThreshold
     if (purchasePrice < 0) return NextResponse.json({ error: 'Purchase price cannot be negative' }, { status: 400 })
     if (salePrice < 0) return NextResponse.json({ error: 'Sale price cannot be negative' }, { status: 400 })
     if (stock < 0) return NextResponse.json({ error: 'Stock cannot be negative' }, { status: 400 })
-    if (gstRate < 0 || gstRate > 100) return NextResponse.json({ error: 'GST rate must be between 0 and 100' }, { status: 400 })
+    if (looseStock < 0) return NextResponse.json({ error: 'Loose stock cannot be negative' }, { status: 400 })
+    if (lowStockThreshold < 0) return NextResponse.json({ error: 'Low stock threshold cannot be negative' }, { status: 400 })
+    if (gstRate < 0 || gstRate > 40) return NextResponse.json({ error: 'GST rate must be between 0 and 40' }, { status: 400 })
+    // P0 #35: GST rate allowed values — accept standard Indian slabs + common rates, reject nonsensical values
+    const standardGstRates = [0, 0.25, 3, 5, 12, 18, 28, 40]
+    if (!standardGstRates.includes(gstRate) && !Number.isInteger(gstRate)) {
+      return NextResponse.json({ error: 'GST rate must be a standard rate (0, 0.25, 3, 5, 12, 18, 28, 40) or integer value' }, { status: 400 })
+    }
 
     // §PRODUCT-FEEDBACK-DELAY: optional per-product override (1–168 integer
     // hours, same bounds as the global AppSettings value). Semantics:
@@ -104,7 +113,8 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         wholesalePrice: body.wholesalePrice ? Number(body.wholesalePrice) : null,
         gstRate,
         stock,
-        lowStockThreshold: Number(body.lowStockThreshold) || 5,
+        looseStock,
+        lowStockThreshold,
         supplierId: body.supplierId || null,
         // PRD Part 11: Dual-stock + retail config
         retailEnabled: body.retailEnabled ?? false,
@@ -112,7 +122,6 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         conversionFactor: body.retailEnabled ? (Number(body.conversionFactor) || null) : null,
         retailSalePrice: body.retailEnabled ? (Number(body.retailSalePrice) || 0) : null,
         retailMrp: body.retailEnabled ? (body.retailMrp ? Number(body.retailMrp) : null) : null,
-        looseStock: body.retailEnabled ? (Number(body.looseStock) || 0) : 0,
         subCategory: body.subCategory || null,
         feedbackDelayHours,
         // PRD Part 35: AI auto-fill + nested category + publishing
@@ -141,6 +150,19 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
 
     const existing = await db.product.findFirst({ where: { id, businessId } })
     if (!existing) return NextResponse.json({ error: 'Not found in your business' }, { status: 404 })
+
+    // P0 #34: Block delete if product is referenced in invoices, POs, or stock movements
+    const [invoiceItems, poItems, stockMovements] = await Promise.all([
+      db.invoiceItem.count({ where: { productId: id } }),
+      db.purchaseOrderItem.count({ where: { matchedProductId: id } }),
+      db.stockMovement.count({ where: { productId: id } }),
+    ])
+    if (invoiceItems > 0 || poItems > 0 || stockMovements > 0) {
+      return NextResponse.json(
+        { error: 'Cannot delete product — it has associated invoices, purchase orders, or stock movements. Archive instead.' },
+        { status: 409 }
+      )
+    }
 
     await db.product.delete({ where: { id } })
     return NextResponse.json({ ok: true })
