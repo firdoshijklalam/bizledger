@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
+import { logAudit, AUDIT_ACTIONS, ENTITY_TYPES } from '@/lib/audit'
 
 // §NOTIFICATION-PREFERENCES: Dedicated endpoint for notification channel
 // preferences using NORMALIZED per-channel rows.
@@ -49,19 +50,28 @@ export async function updateChannelPreference(
   }
 
   // §ATOMIC-UPSERT: Single SQL statement — INSERT ... ON CONFLICT UPDATE.
-  await db.notificationChannelPreference.upsert({
-    where: {
-      businessId_key: { businessId, key },
-    },
-    update: { enabled: value },
-    create: {
-      businessId,
-      key,
-      enabled: value,
-    },
-  })
+    await db.notificationChannelPreference.upsert({
+      where: {
+        businessId_key: { businessId, key },
+      },
+      update: { enabled: value },
+      create: {
+        businessId,
+        key,
+        enabled: value,
+      },
+    })
 
-  return { ok: true, key, value, status: 200 }
+    // §AUDIT-LOG: Record notification preference change for compliance.
+    await logAudit({
+      businessId,
+      action: AUDIT_ACTIONS.UPDATE,
+      entityType: ENTITY_TYPES.NOTIFICATION_PREFERENCE,
+      description: `Notification channel '${key}' ${value ? 'enabled' : 'disabled'}`,
+      metadata: JSON.stringify({ channelKey: key, enabled: value }),
+    })
+
+    return { ok: true, key, value, status: 200 }
 }
 
 // §EXTRACTED-CORE: The core logic of the GET handler.

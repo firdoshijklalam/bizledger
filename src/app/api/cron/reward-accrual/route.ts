@@ -67,16 +67,10 @@ export const maxDuration = 60
 const CRON_SECRET = process.env.CRON_SECRET
 
 function isAuthorized(req: NextRequest): boolean {
-  if (!CRON_SECRET) {
-    // §NO-SECRET-CONFIGURED: fail closed. The operator must set CRON_SECRET
-    // in Vercel env before the cron can run. This prevents anonymous access.
-    return false
-  }
-  // §BEARER-TOKEN: Vercel Cron sends "Bearer <secret>". Accept that form.
+  const secret = process.env.CRON_SECRET
+  if (!secret) return false // fail-closed
   const authHeader = req.headers.get('authorization') || req.headers.get('Authorization')
-  if (authHeader === `Bearer ${CRON_SECRET}`) return true
-  // §RAW-SECRET: also accept the raw secret (for manual curl testing).
-  if (authHeader === CRON_SECRET) return true
+  if (authHeader === `Bearer ${secret}`) return true
   return false
 }
 
@@ -113,11 +107,4 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     )
   }
-}
-
-// §GET-ALIAS: Vercel Cron can be configured to use GET or POST. Support both
-// with the same auth + logic. POST is preferred (CRON_SECRET in header is
-// not logged in access logs the way query params are).
-export async function GET(req: NextRequest) {
-  return POST(req)
 }

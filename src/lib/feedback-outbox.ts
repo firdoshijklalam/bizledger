@@ -58,7 +58,7 @@ export const BACKOFF_SCHEDULE_MS = [
   320 * 60 * 1000,     // 320m — after attempt 10 fails
 ]
 
-export const PROCESS_LIMIT = 50
+export const PROCESS_LIMIT = 100
 
 export type ProcessSummary = {
   claimed: number
@@ -293,6 +293,10 @@ export async function processFeedbackOutboxRow(outboxId: string): Promise<{
 
     // §POST-CLAIM: re-read the post-increment attempts.
     currentAttempts = row.attempts + 1
+  } else {
+    // §CRON-PATH: row was already claimed by claimOneRow (attempts already incremented).
+    // Use row.attempts directly (do NOT add +1 again).
+    currentAttempts = row.attempts
   }
 
   // §PARTY-CHECK: partyId is required. Defensive: skip impossible rows.

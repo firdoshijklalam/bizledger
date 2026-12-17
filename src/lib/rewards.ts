@@ -135,17 +135,6 @@ export async function accrueCustomerRewardFromInvoice(
     return { accrued: false, error: 'Invoice has no partyId (walk-in sale)' }
   }
 
-  // §STEP-2: Pre-check idempotency OUTSIDE the transaction (fast path).
-  // The unique constraint is the AUTHORITATIVE guard; this is just an
-  // optimization to avoid the profit calculation + transaction for the
-  // common retry case.
-  const existingEvent = await db.customerRewardEvent.findFirst({
-    where: { businessId, sourceInvoiceId: invoice.id },
-  })
-  if (existingEvent) {
-    return { accrued: false, event: existingEvent }
-  }
-
   // §STEP-3: Calculate eligible profit (same formula as lifetime-profit API)
   const grossRevenue = invoice.subtotal.toNumber()
   const discountAmount = invoice.discountAmount.toNumber()
@@ -313,6 +302,19 @@ async function runAccrualTransaction(params: {
   const { businessId, partyId, invoiceId, profit, threshold } = params
 
   const result = await db.$transaction(async (tx) => {
+    // §STEP-0: Idempotency pre-check INSIDE the transaction.
+    // This closes the void+accrual race window: the void reversal deletes
+    // the event inside its own transaction. If our pre-check runs INSIDE
+    // our transaction (which starts AFTER the void transaction commits if
+    // serialized), we see the deletion. If we race, the unique constraint
+    // (SOURCE_INVOICE) is the authoritative guard anyway.
+    const existingEvent = await tx.customerRewardEvent.findFirst({
+      where: { businessId, sourceInvoiceId: invoiceId },
+    })
+    if (existingEvent) {
+      return { accrued: false, event: existingEvent }
+    }
+
     // §STEP-A: Find or create the current ACTIVE cycle.
     //
     // The findFirst is the fast path. If no ACTIVE cycle exists, we attempt
@@ -517,10 +519,11 @@ export interface RewardReversalPlan {
 export function planRewardReversal(input: RewardReversalPlanInput): RewardReversalPlan {
   const newAccumulated =
     Math.round((input.cycleAccumulated - input.eventAmount) * 100) / 100
+  const roundedThreshold = Math.round(input.cycleThreshold * 100) / 100
   const revertUnlock =
     input.cycleStatus === 'UNLOCKED' &&
     !input.rewardGivenExists &&
-    newAccumulated < input.cycleThreshold
+    newAccumulated < roundedThreshold
   return {
     decrementAmount: input.eventAmount,
     revertUnlock,

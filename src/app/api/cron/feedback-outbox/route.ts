@@ -38,7 +38,6 @@ function isAuthorized(req: NextRequest): boolean {
   const authHeader = req.headers.get('authorization') || req.headers.get('Authorization')
   if (!authHeader) return false
   if (authHeader === `Bearer ${secret}`) return true
-  if (authHeader === secret) return true
   return false
 }
 
@@ -66,11 +65,7 @@ export async function POST(req: NextRequest) {
     console.error('Feedback outbox cron failed:', e)
     return NextResponse.json(
       { ok: false, error: String(e?.message ?? e).slice(0, 500) },
-      { status: 500 },
+      { status: 500 }
     )
   }
-}
-
-export async function GET(req: NextRequest) {
-  return POST(req)
 }

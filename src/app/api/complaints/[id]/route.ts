@@ -3,6 +3,7 @@ import { db, getCurrentBusiness } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { logAudit } from '@/lib/audit'
 import { serializeDecimals } from '@/lib/decimal-serializer'
+import { requireRole } from '@/lib/auth/session'
 import {
   COMPLAINT_STATUSES,
   COMPLAINT_PRIORITIES,
@@ -265,8 +266,12 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 // DELETE /api/complaints/[id] — ARCHIVE (soft-delete) instead of hard-delete.
 // Sets status=CLOSED if not already closed. Preserves the complaint + all
 // event history. Returns 200 with the archived complaint.
-export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
+    // §RBAC: Only OWNER or ADMIN can archive complaints.
+    const user = await requireRole(['OWNER', 'ADMIN'])
+    if (user instanceof NextResponse) return user
+
     const { id } = await params
     const business = await getCurrentBusiness()
     if (!business) return NextResponse.json({ error: 'No business' }, { status: 400 })

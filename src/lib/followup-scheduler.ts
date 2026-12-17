@@ -191,7 +191,18 @@ async function createFollowUpNotification(opts: {
       // §DEDUP: the unique index (businessId, followUpId, type) rejected
       // the insert — a notification of this type already exists for this
       // follow-up. This is the expected dedup behavior.
-      return { created: false, deduped: true }
+      // §P2002-CLASSIFICATION: check the target index to ensure this is
+      // the EXPECTED dedup (follow-up notification unique index), not an
+      // unrelated unique constraint violation (e.g., on businessId+type+invoiceId).
+      const target = e?.meta?.target
+      const isFollowUpNotifIndex = Array.isArray(target)
+        ? target.some(t => typeof t === 'string' && t.includes('followUpId'))
+        : typeof target === 'string' && target.includes('followUpId')
+      if (isFollowUpNotifIndex) {
+        return { created: false, deduped: true }
+      }
+      // §UNRELATED-P2002: different unique constraint violated — rethrow.
+      throw e
     }
     // §UNRELATED-ERROR: do NOT swallow. Rethrow so the caller can handle.
     throw e

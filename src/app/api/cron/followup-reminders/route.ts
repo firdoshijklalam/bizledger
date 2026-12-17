@@ -32,7 +32,6 @@ function isAuthorized(req: NextRequest): boolean {
   if (!secret) return false // fail-closed
   const authHeader = req.headers.get('authorization') || req.headers.get('Authorization')
   if (authHeader === `Bearer ${secret}`) return true
-  if (authHeader === secret) return true
   return false
 }
 
@@ -54,8 +53,4 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     )
   }
-}
-
-export async function GET(req: NextRequest) {
-  return POST(req)
 }

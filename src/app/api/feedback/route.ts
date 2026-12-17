@@ -123,24 +123,40 @@ export async function POST(req: NextRequest) {
     // §DELAY-HOURS-VALIDATION: optional override. Accept finite numbers OR
     // non-empty numeric strings (HTML <input type=number> sends strings).
     // Reject booleans/null/objects/arrays/non-numeric/over-max/under-min.
+    // Use strict regex to reject malformed strings like "1.5.5", "  ", "-5".
     let explicitDelayHours: number | undefined
     if (body.delayHours !== undefined && body.delayHours !== null) {
       const v = body.delayHours
-      const isAcceptableType = typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')
-      if (!isAcceptableType) {
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v) || !Number.isInteger(v) || v < FEEDBACK_DELAY_MIN_HOURS || v > FEEDBACK_DELAY_MAX_HOURS) {
+          return NextResponse.json(
+            { error: `delayHours must be a finite integer between ${FEEDBACK_DELAY_MIN_HOURS} and ${FEEDBACK_DELAY_MAX_HOURS}` },
+            { status: 400 },
+          )
+        }
+        explicitDelayHours = v
+      } else if (typeof v === 'string') {
+        const trimmed = v.trim()
+        if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+          return NextResponse.json(
+            { error: `delayHours must be a finite integer between ${FEEDBACK_DELAY_MIN_HOURS} and ${FEEDBACK_DELAY_MAX_HOURS}` },
+            { status: 400 },
+          )
+        }
+        const n = Number(trimmed)
+        if (!Number.isFinite(n) || !Number.isInteger(n) || n < FEEDBACK_DELAY_MIN_HOURS || n > FEEDBACK_DELAY_MAX_HOURS) {
+          return NextResponse.json(
+            { error: `delayHours must be a finite integer between ${FEEDBACK_DELAY_MIN_HOURS} and ${FEEDBACK_DELAY_MAX_HOURS}` },
+            { status: 400 },
+          )
+        }
+        explicitDelayHours = n
+      } else {
         return NextResponse.json(
           { error: `delayHours must be a finite integer between ${FEEDBACK_DELAY_MIN_HOURS} and ${FEEDBACK_DELAY_MAX_HOURS}` },
           { status: 400 },
         )
       }
-      const n = Number(v)
-      if (!Number.isFinite(n) || !Number.isInteger(n) || n < FEEDBACK_DELAY_MIN_HOURS || n > FEEDBACK_DELAY_MAX_HOURS) {
-        return NextResponse.json(
-          { error: `delayHours must be a finite integer between ${FEEDBACK_DELAY_MIN_HOURS} and ${FEEDBACK_DELAY_MAX_HOURS}` },
-          { status: 400 },
-        )
-      }
-      explicitDelayHours = n
     }
 
     // §TENANT-OWNERSHIP-VALIDATION: verify all referenced entities belong to

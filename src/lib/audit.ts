@@ -71,6 +71,8 @@ export const AUDIT_ACTIONS = {
   STAFF_CREATE: 'staff_create',
   STAFF_UPDATE: 'staff_update',
   STAFF_DELETE: 'staff_delete',
+  // Notification preferences
+  UPDATE: 'update',
 } as const
 
 /**
@@ -84,4 +86,5 @@ export const ENTITY_TYPES = {
   SETTINGS: 'settings',
   STAFF: 'staff',
   EXPORT: 'export',
+  NOTIFICATION_PREFERENCE: 'notification_preference',
 } as const

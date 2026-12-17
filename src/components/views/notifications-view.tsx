@@ -90,15 +90,30 @@ export function NotificationsView() {
     // §DEEP-LINK: Use the server-provided `link` field.
     // Do NOT use party-name string matching for real notifications.
     if (n.link) {
-      // §LINK-FORMAT: The link can be a simple view name or a path.
-      // For now, treat it as a view ID if it matches a known view.
+      // §LINK-SANITIZATION: Prevent XSS/open-redirect by allowing only
+      // known internal view names or safe relative paths. Reject
+      // javascript:, data:, http(s)://external, and other dangerous schemes.
       const knownViews = ['dashboard', 'khata', 'inventory', 'billing', 'reports', 'settings', 'sourcing', 'sale-pad', 'history']
-      if (knownViews.includes(n.link)) {
-        setActiveView(n.link as any)
-      } else if (n.link.startsWith('/')) {
+      const safeLink = n.link.trim()
+      
+      // §BLOCK-DANGEROUS: reject javascript:, data:, vbscript:, and external URLs
+      if (/^(javascript|data|vbscript|mailto|tel):/i.test(safeLink)) {
+        console.warn('[Notifications] Blocked dangerous link:', safeLink)
+        return
+      }
+      if (/^https?:\/\//i.test(safeLink)) {
+        // Allow only same-origin relative paths (starting with /)
+        // Full URLs are rejected to prevent open redirect
+        console.warn('[Notifications] Blocked external URL:', safeLink)
+        return
+      }
+      
+      if (knownViews.includes(safeLink)) {
+        setActiveView(safeLink as any)
+      } else if (safeLink.startsWith('/')) {
         // Future: handle URL-based links with query params
         // For now, just navigate to the view if it's in the path
-        const view = n.link.split('/')[1]
+        const view = safeLink.split('/')[1]
         if (knownViews.includes(view)) {
           setActiveView(view as any)
         }
