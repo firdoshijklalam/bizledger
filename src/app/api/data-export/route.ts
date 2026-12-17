@@ -117,10 +117,12 @@ export async function GET(req: NextRequest) {
       ])
     }
     const csv = '\uFEFF' + rows.map((r) => r.map(escapeCsvField).join(',')).join('\r\n')
+    // §FILENAME-SANITIZATION: Remove Windows-forbidden chars (\ / : * ? " < > |) and extra spaces
+    const safeName = business.name.replace(/[\s\/:*?"<>|]+/g, '_')
     return new NextResponse(csv, {
       headers: {
         'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${business.name.replace(/\s+/g, '_')}_Transactions_${new Date().toISOString().split('T')[0]}.csv"`,
+        'Content-Disposition': `attachment; filename="${safeName}_Transactions_${new Date().toISOString().split('T')[0]}.csv"`,
       },
     })
   }

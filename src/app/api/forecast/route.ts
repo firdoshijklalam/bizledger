@@ -11,34 +11,45 @@ export async function GET(req: NextRequest) {
   const business = await getCurrentBusiness()
   if (!business) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 
+  const now = new Date()
+  const msPerMonth = 30 * 86400000
+  const windowStart = new Date(now.getTime() - months * msPerMonth)
+  const halfWindowMs = (months * msPerMonth) / 2
+  const halfWindowStart = new Date(now.getTime() - halfWindowMs)
+
+  // P0 #6: Push date filter and non-void status to Prisma where clause
+  // Instead of loading ALL invoiceItems and filtering in JS, filter at DB level
   const products = await db.product.findMany({
     where: { businessId: business.id },
     include: {
       invoiceItems: {
+        where: {
+          invoice: {
+            status: { not: 'void' },
+            createdAt: { gte: windowStart },  // Only items in the forecast window
+          },
+        },
         include: { invoice: { select: { createdAt: true } } },
       },
     },
   })
 
-  const now = new Date()
-  const msPerMonth = 30 * 86400000
-  const windowStart = new Date(now.getTime() - months * msPerMonth)
-
   const forecasts = products.map((p) => {
-    // Aggregate sales over the configured window
-    const recentSales = p.invoiceItems.filter((it) => new Date(it.invoice.createdAt) >= windowStart)
+    // All invoiceItems are already filtered by date range and non-void status
+    const recentSales = p.invoiceItems
     const recentQty = recentSales.reduce((s, it) => s + it.quantity, 0)
     const avgPerMonth = recentQty / months
 
     // Trend: compare the most recent half-window vs the older half-window
-    const halfWindowMs = (months * msPerMonth) / 2
-    const halfWindowStart = new Date(now.getTime() - halfWindowMs)
-    const recentHalf = p.invoiceItems.filter((it) => new Date(it.invoice.createdAt) >= halfWindowStart)
+    const recentHalf = recentSales
+      .filter((it) => new Date(it.invoice.createdAt) >= halfWindowStart)
       .reduce((s, it) => s + it.quantity, 0)
-    const olderHalf = p.invoiceItems.filter((it) => {
-      const d = new Date(it.invoice.createdAt)
-      return d >= windowStart && d < halfWindowStart
-    }).reduce((s, it) => s + it.quantity, 0)
+    const olderHalf = recentSales
+      .filter((it) => {
+        const d = new Date(it.invoice.createdAt)
+        return d >= windowStart && d < halfWindowStart
+      })
+      .reduce((s, it) => s + it.quantity, 0)
 
     // FIXED: when both halves are zero, trend = 0 (not 100%)
     let trendPct = 0
@@ -55,8 +66,9 @@ export async function GET(req: NextRequest) {
     const trendFactor = 1 + (trendPct / 100) * 0.3
     const predicted = Math.max(0, Math.round(avgPerMonth * trendFactor))
 
-    // Confidence based on data volume
-    const confidence: 'high' | 'medium' | 'low' = recentSales.length >= 10 ? 'high' : recentSales.length >= 3 ? 'medium' : 'low'
+    // Confidence based on data volume (distinct invoices, not items)
+    const distinctInvoices = new Set(recentSales.map((it) => it.invoiceId)).size
+    const confidence: 'high' | 'medium' | 'low' = distinctInvoices >= 10 ? 'high' : distinctInvoices >= 3 ? 'medium' : 'low'
 
     const daysUntilOutOfStock = avgPerMonth > 0 ? Math.round(p.stock / (avgPerMonth / 30)) : null
 

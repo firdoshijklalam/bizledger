@@ -527,17 +527,9 @@ export async function GET(req: NextRequest) {
       .slice(0, 10)
       .map((b) => ({ id: b.id, name: b.name, value: b.total }))
 
-    // 11. Inventory trend (6 months — simplified, uses current inventory value)
+    // 11. Inventory trend — NOT IMPLEMENTED (requires historical stockMovement aggregation)
+    // Return empty array instead of fake data to avoid misleading KPIs
     const inventoryTrend: Array<{ month: string; value: number }> = []
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date()
-      d.setMonth(d.getMonth() - i)
-      const trendValue = Math.max(0, inventoryValue - i * 500)
-      inventoryTrend.push({
-        month: d.toLocaleDateString('en-IN', { month: 'short' }),
-        value: Math.round(trendValue),
-      })
-    }
 
     // §P16-STEP3.8.1-DASHBOARD-CARDS: Range-level Gross Profit + Net Profit
     // for the new "Gross Profit" and "Net Profit / Loss" dashboard cards.

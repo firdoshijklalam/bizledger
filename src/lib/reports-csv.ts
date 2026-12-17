@@ -22,6 +22,9 @@
  *   - BUG 4: /api/reports accepted no date-range query parameters. The P&L
  *     and GST date filter buttons in the UI were cosmetic. Now the API
  *     accepts ?start=YYYY-MM-DD&end=YYYY-MM-DD and filters accordingly.
+ *   - BUG 5: CSV formula injection — values starting with =, +, -, @, or tab
+ *     are now neutralized with a leading single quote while plain numbers
+ *     like -1500.50 remain numeric.
  */
 
 // ─── CSV escape (RFC 4180) ─────────────────────────────────────────────────
@@ -48,8 +51,16 @@
 export function escapeCsvField(value: any): string {
   if (value === null || value === undefined) return ''
   const str = typeof value === 'string' ? value : String(value)
+
+  // §FORMULA-INJECTION: Neutralize leading formula characters
+  // Check if it's a plain finite number (including negative decimals like -1500.50)
+  const isPlainNumber = /^-?\d+(\.\d+)?$/.test(str.trim())
+  if (!isPlainNumber && /^[=+\-@	]/.test(str)) {
+    return "'" + str
+  }
+
   // §RFC4180: Wrap in quotes if the field contains comma, quote, newline, or CR.
-  if (/[",\n\r]/.test(str)) {
+  if (/[\",\n\r]/.test(str)) {
     return '"' + str.replace(/"/g, '""') + '"'
   }
   return str

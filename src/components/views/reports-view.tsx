@@ -471,13 +471,10 @@ export function ReportsView() {
         })}
       </div>
 
-      {/* §EXPORT-BUTTONS: "Export CSV" (contextual per-report CSV download)
-          and "Print" (browser print-to-PDF). */}
+      {/* §EXPORT-BUTTONS: \"Export CSV\" (contextual per-report CSV download)
+          and \"Print\" (browser print-to-PDF). */}
       {activeReport !== 'feedback' && (
         <div className="grid grid-cols-3 gap-2 action-buttons">
-          <Button variant="outline" onClick={() => exportExcel(REPORTS.find((r) => r.id === activeReport)!.label)} className="h-11 flex-col text-xs">
-            <FileSpreadsheet className="w-4 h-4 mb-0.5" /> {t('rep.exportExcel')}
-          </Button>
           <Button variant="outline" onClick={() => exportExcel(REPORTS.find((r) => r.id === activeReport)!.label)} className="h-11 flex-col text-xs">
             <FileSpreadsheet className="w-4 h-4 mb-0.5" /> {t('rep.exportCsv')}
           </Button>

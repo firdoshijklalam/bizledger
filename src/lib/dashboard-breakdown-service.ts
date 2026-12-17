@@ -131,6 +131,13 @@ export interface BreakdownResponse {
     fallbackItems: number
     isApproximate: boolean
   }
+  // §P1 #14: Indicates if detail arrays were capped at MAX_DETAIL_ROWS
+  truncated: {
+    revenueSources: boolean
+    cogsSources: boolean
+    authoritativeExpenses: boolean
+    legacyExpenses: boolean
+  }
 }
 
 /**
@@ -225,56 +232,62 @@ export async function getBreakdown(
   const bucketEnd: Date = bucket.end
 
   // ─── §SELF-CONTAINED-QUERIES ──────────────────────────────────────
-  // §FIX-FINDING-1: Use HALF-OPEN interval [bucketStart, bucketEnd) — matching
-  // the dashboard route's in-memory filter (line 337: >= bucketStart && < bucketEnd).
-  // The previous `lte: bucketEnd` could double-count records exactly at bucket
-  // boundaries (where bucket[N].end === bucket[N+1].start).
-  // §FIX-FINDING-2: REMOVED take: 200 / take: 100 caps. The dashboard route
-  // fetches ALL invoices/transactions in range with NO cap. Keeping caps here
-  // would cause breakdown summary ≠ dashboard bucket summary for high-volume
-  // buckets (>200 invoices or >100 expense transactions). The endpoint is
-  // already scoped to one bucket + one business, so the query is bounded by
-  // the bucket's time window, not an arbitrary row count.
-  const [bucketInvoices, bucketExpenseTxns] = await Promise.all([
-    db.invoice.findMany({
-      where: {
-        businessId,
-        type: { in: [...REVENUE_INVOICE_TYPES] },
-        status: { not: 'void' },
-        createdAt: { gte: bucketStart, lt: bucketEnd },
-      },
-      include: {
-        party: { select: { id: true, name: true } },
-        items: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                name: true,
-                purchasePrice: true,
+    // §FIX-FINDING-1: Use HALF-OPEN interval [bucketStart, bucketEnd) — matching
+    // the dashboard route's in-memory filter (line 337: >= bucketStart && < bucketEnd).
+    // The previous `lte: bucketEnd` could double-count records exactly at bucket
+    // boundaries (where bucket[N].end === bucket[N+1].start).
+    // §FIX-FINDING-2: REMOVED take: 200 / take: 100 caps. The dashboard route
+    // fetches ALL invoices/transactions in range with NO cap. Keeping caps here
+    // would cause breakdown summary ≠ dashboard bucket summary for high-volume
+    // buckets (>200 invoices or >100 expense transactions). The endpoint is
+    // already scoped to one bucket + one business, so the query is bounded by
+    // the bucket's time window, not an arbitrary row count.
+    // §P1 #14: Add reasonable row cap (5000) for detail rows to prevent
+    // Vercel function timeout/memory issues on high-volume buckets.
+    // Aggregate totals (summary) remain accurate — only detail arrays are capped.
+    const MAX_DETAIL_ROWS = 5000
+    const [bucketInvoices, bucketExpenseTxns] = await Promise.all([
+      db.invoice.findMany({
+        where: {
+          businessId,
+          type: { in: [...REVENUE_INVOICE_TYPES] },
+          status: { not: 'void' },
+          createdAt: { gte: bucketStart, lt: bucketEnd },
+        },
+        include: {
+          party: { select: { id: true, name: true } },
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  purchasePrice: true,
+                },
               },
             },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    }),
-    db.transaction.findMany({
-      where: {
-        businessId,
-        createdAt: { gte: bucketStart, lt: bucketEnd },
-        OR: [
-          { transactionSubtype: 'operating_expense' },
-          {
-            transactionSubtype: null,
-            type: { in: [...EXPENSE_TYPES] },
-            invoiceId: null,
-          },
-        ],
-      },
-      orderBy: { createdAt: 'desc' },
-    }),
-  ])
+        orderBy: { createdAt: 'desc' },
+        take: MAX_DETAIL_ROWS,
+      }),
+      db.transaction.findMany({
+        where: {
+          businessId,
+          createdAt: { gte: bucketStart, lt: bucketEnd },
+          OR: [
+            { transactionSubtype: 'operating_expense' },
+            {
+              transactionSubtype: null,
+              type: { in: [...EXPENSE_TYPES] },
+              invoiceId: null,
+            },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        take: MAX_DETAIL_ROWS,
+      }),
+    ])
 
   // ─── §BUILD-BREAKDOWN ─────────────────────────────────────────────
 
@@ -442,6 +455,13 @@ export async function getBreakdown(
       snapshotItems,
       fallbackItems,
       isApproximate: fallbackItems > 0,
+    },
+    // §P1 #14: Detail row truncation flags
+    truncated: {
+      revenueSources: revenueSources.length >= MAX_DETAIL_ROWS,
+      cogsSources: cogsSources.length >= MAX_DETAIL_ROWS,
+      authoritativeExpenses: authoritativeExpenses.length >= MAX_DETAIL_ROWS,
+      legacyExpenses: legacyExpenses.length >= MAX_DETAIL_ROWS,
     },
   }
 }
