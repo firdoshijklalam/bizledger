@@ -265,6 +265,7 @@ export function SideDrawerFab() {
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
     if (fabOpen) return
     e.preventDefault()
+    e.stopPropagation()
     setInteracted(true)
     setPeekMode(false)
     const ds = dragRef.current
@@ -482,6 +483,7 @@ export function SideDrawerFab() {
 
         <motion.button
           onPointerDown={handlePointerDown}
+          onClick={(e) => { e.stopPropagation(); if (!fabOpen) setFabOpen(true); }}
           className={`absolute inset-0 flex items-center justify-center w-16 h-16 rounded-full text-primary-foreground shadow-lg ring-4 ring-background/40 backdrop-blur-xl border border-white/20 ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
           style={{
             backgroundColor: 'color-mix(in oklch, var(--primary) 45%, transparent)',

@@ -61,7 +61,7 @@ export function middleware(req: NextRequest) {
     loginUrl.searchParams.set('next', pathname + req.nextUrl.search)
     const redirectResponse = NextResponse.redirect(loginUrl)
     // Apply security headers to the redirect response as well
-    redirectResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+    redirectResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
     redirectResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
     redirectResponse.headers.set('X-Content-Type-Options', 'nosniff')
     redirectResponse.headers.set('X-Frame-Options', 'DENY')
@@ -84,7 +84,7 @@ export function middleware(req: NextRequest) {
         },
         { status: 403 }
       )
-      blockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+      blockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
       blockResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
       blockResponse.headers.set('X-Content-Type-Options', 'nosniff')
       blockResponse.headers.set('X-Frame-Options', 'DENY')
@@ -107,7 +107,7 @@ export function middleware(req: NextRequest) {
           },
           { status: 429 }
         )
-        lockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+        lockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
         lockResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
         lockResponse.headers.set('X-Content-Type-Options', 'nosniff')
         lockResponse.headers.set('X-Frame-Options', 'DENY')
@@ -136,14 +136,14 @@ export function middleware(req: NextRequest) {
       "frame-ancestors 'self' https://*.space-z.ai http://*.space-z.ai https://preview-chat-*.space-z.ai http://preview-chat-*.space-z.ai"
     )
     response.headers.set('X-XSS-Protection', '1; mode=block')
-    response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+    response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
   } else {
     // Page CSP: allow Next.js hydration scripts, styles, data:, blob: and app API/media origins
     response.headers.set(
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.space-z.ai; frame-ancestors 'self' https://*.space-z.ai http://*.space-z.ai https://preview-chat-*.space-z.ai http://preview-chat-*.space-z.ai"
     )
-    response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+    response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
   }
 
   return response

@@ -75,12 +75,12 @@ export function useNotifications() {
 
   // §ITEMS: useFetch auto-extracts .items from the paginated response.
   // The query key is [url, refreshKey, timeoutMs, ...deps] = [url, refreshKey, 10000].
-  const { data: items, loading, error, refetch } = useFetch<DbNotification[]>(NOTIFICATIONS_URL, [])
+  const { data: items, loading, error, refetch } = useFetch<DbNotification[]>(NOTIFICATIONS_URL, [], { timeoutMs: 25000 })
 
   // §QUERY-KEY: Match useFetch's key pattern so setQueryData targets the
   // correct cache entry. useFetch builds: [url, refreshKey, timeoutMs, ...deps].
-  // deps = [] (our useFetch call passes []), timeoutMs = 10000 (default).
-  const itemsQueryKey = [NOTIFICATIONS_URL, refreshKey, 10000]
+  // deps = [] (our useFetch call passes []), timeoutMs = 25000 (increased for Neon cold-start).
+  const itemsQueryKey = [NOTIFICATIONS_URL, refreshKey, 25000]
 
   // §FETCH-UNREAD: Re-fetch the full API response to get unreadTotal.
   // Used after markRead/markAllRead failures to restore the correct count.
