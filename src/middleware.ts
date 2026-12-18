@@ -59,7 +59,14 @@ export function middleware(req: NextRequest) {
     loginUrl.pathname = '/login'
     loginUrl.search = ''
     loginUrl.searchParams.set('next', pathname + req.nextUrl.search)
-    return NextResponse.redirect(loginUrl)
+    const redirectResponse = NextResponse.redirect(loginUrl)
+    // Apply security headers to the redirect response as well
+    redirectResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+    redirectResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
+    redirectResponse.headers.set('X-Content-Type-Options', 'nosniff')
+    redirectResponse.headers.set('X-Frame-Options', 'DENY')
+    redirectResponse.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return redirectResponse
   }
 
   // In development mode: skip IP blocking and brute-force checks
@@ -68,7 +75,7 @@ export function middleware(req: NextRequest) {
     // Threat 2: IP blocking — check if IP is banned
     const blockStatus = isIPBlocked(clientIP)
     if (blockStatus.blocked) {
-      return NextResponse.json(
+      const blockResponse = NextResponse.json(
         {
           error: 'Access denied',
           reason: blockStatus.reason,
@@ -77,13 +84,19 @@ export function middleware(req: NextRequest) {
         },
         { status: 403 }
       )
+      blockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+      blockResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
+      blockResponse.headers.set('X-Content-Type-Options', 'nosniff')
+      blockResponse.headers.set('X-Frame-Options', 'DENY')
+      blockResponse.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+      return blockResponse
     }
 
     // Threat 4: Check brute-force lockout on auth routes
     if (pathname === '/api/pin' || pathname === '/api/biometric/gate') {
       const lockStatus = isLockedOut(clientIP)
       if (lockStatus.locked) {
-        return NextResponse.json(
+        const lockResponse = NextResponse.json(
           {
             error: 'Account temporarily locked',
             reason: 'Too many failed attempts',
@@ -94,6 +107,12 @@ export function middleware(req: NextRequest) {
           },
           { status: 429 }
         )
+        lockResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+        lockResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
+        lockResponse.headers.set('X-Content-Type-Options', 'nosniff')
+        lockResponse.headers.set('X-Frame-Options', 'DENY')
+        lockResponse.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+        return lockResponse
       }
     }
   }
