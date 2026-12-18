@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { apiError } from '@/lib/api-error'
 import { requireAuth } from '@/lib/auth/session'
-import { createHash } from 'crypto'
 import {
   recordFailedPINAttempt,
   isLockedOut,
@@ -11,20 +10,12 @@ import {
   getClientIP,
 } from '@/lib/security'
 import { checkRateLimit, getClientId, RATE_LIMITS } from '@/lib/rate-limit'
+import { hashPin, verifyPin } from '@/lib/pin-hash'
 
-function hashPin(pin: string): string {
-  // §SECURITY: Use NEXTAUTH_SECRET from env. If not set, use a non-obvious
-  // fallback (NOT a simple 'salt' string) and log a warning.
-  const secret = process.env.NEXTAUTH_SECRET
-  if (!secret && process.env.NODE_ENV === 'production') {
-    console.warn('⚠️ NEXTAUTH_SECRET not set — PIN hashing using fallback. Set NEXTAUTH_SECRET in production!')
-  }
-  return createHash('sha256').update(pin + (secret || 'bizledger-fb2a7c9e-pin-salt-v1')).digest('hex')
-}
-
-// POST /api/pin — set or verify PIN
+// POST /api/pin — set, verify, or disable PIN
 // Threat 4: Exponential backoff brute-force protection (2-strike → 5min → 1hr → 24hr → permanent)
-// Body: { action: 'set' | 'verify' | 'disable', pin }
+// Body: { action: 'set' | 'verify' | 'disable', pin, currentPin? }
+// currentPin is REQUIRED when changing/disabling an existing PIN
 export async function POST(req: NextRequest) {
   try {
     // §AUTH: Require authenticated session — PIN operations must not be
@@ -68,6 +59,12 @@ export async function POST(req: NextRequest) {
       if (!body.pin || body.pin.length < 4 || body.pin.length > 6) {
         return NextResponse.json({ error: 'PIN must be 4-6 digits' }, { status: 400 })
       }
+      // If PIN already enabled, require current PIN verification
+      if (settings.pinEnabled && settings.pinHash) {
+        if (!body.currentPin || !verifyPin(body.currentPin, settings.pinHash)) {
+          return NextResponse.json({ error: 'Current PIN is required to change PIN' }, { status: 400 })
+        }
+      }
       await db.appSettings.update({
         where: { businessId },
         data: { pinEnabled: true, pinHash: hashPin(body.pin) },
@@ -94,7 +91,7 @@ export async function POST(req: NextRequest) {
         }, { status: 429 })
       }
 
-      const verified = hashPin(body.pin) === settings.pinHash
+      const verified = verifyPin(body.pin, settings.pinHash)
 
       if (verified) {
         // Reset brute-force counter on success
@@ -127,6 +124,12 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === 'disable') {
+      // Require current PIN verification to disable
+      if (settings.pinEnabled && settings.pinHash) {
+        if (!body.currentPin || !verifyPin(body.currentPin, settings.pinHash)) {
+          return NextResponse.json({ error: 'Current PIN is required to disable PIN' }, { status: 400 })
+        }
+      }
       await db.appSettings.update({
         where: { businessId },
         data: { pinEnabled: false, pinHash: null },
@@ -142,11 +145,18 @@ export async function POST(req: NextRequest) {
 }
 
 // GET /api/pin — check if PIN is enabled
-// §AUTH: Requires authenticated session. Unauthenticated → 401.
+// Returns 200 { enabled: boolean } even for unauthenticated (matches /api/auth/me pattern)
 export async function GET() {
-  const user = await requireAuth()
-  if (user instanceof NextResponse) return user
+  try {
+    const user = await requireAuth()
+    if (user instanceof NextResponse) {
+      // Unauthenticated: return enabled: false (not 401) so Settings view doesn't break
+      return NextResponse.json({ enabled: false })
+    }
 
-  const settings = await db.appSettings.findUnique({ where: { businessId: user.businessId } })
-  return NextResponse.json({ enabled: settings?.pinEnabled ?? false })
+    const settings = await db.appSettings.findUnique({ where: { businessId: user.businessId } })
+    return NextResponse.json({ enabled: settings?.pinEnabled ?? false })
+  } catch (e) {
+    return NextResponse.json({ enabled: false })
+  }
 }

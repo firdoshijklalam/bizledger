@@ -99,27 +99,31 @@ export function middleware(req: NextRequest) {
   }
 
   // Threat 3 + 5: Add security headers.
-  // IMPORTANT: Use SAMEORIGIN (not DENY) for X-Frame-Options so the preview
-  // panel iframe can embed the app. CSP frame-ancestors allows the preview
-  // host. In production these would be tightened to the real merchant domain.
-  // §PAGE-SCOPE: headers are applied to /api responses only — exactly the
-  // scope they had before the §AUTH-GATE widened the matcher to '/'.
-  // Page responses keep their previous header set (no behavioral change for
-  // the HTML shell or preview embedding).
+  // IMPORTANT: Use DENY for X-Frame-Options on pages to prevent clickjacking.
+  // CSP frame-ancestors allows the preview hosts for iframe embedding.
+  // Headers are applied to ALL responses (pages + /api/*) for consistent protection.
   const response = NextResponse.next()
 
+  // HSTS (Threat 3: Strict HTTPS Transport Security)
+  response.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
+  response.headers.set('X-Content-Type-Options', 'nosniff')
+  response.headers.set('X-Frame-Options', 'DENY')
+  response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+
   if (pathname.startsWith('/api/')) {
-    // HSTS (Threat 3: Strict HTTPS Transport Security)
-    response.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
-    response.headers.set('X-Content-Type-Options', 'nosniff')
-    response.headers.set('X-Frame-Options', 'SAMEORIGIN')
+    // Additional API-specific headers
     response.headers.set(
       'Content-Security-Policy',
       "frame-ancestors 'self' https://*.space-z.ai http://*.space-z.ai https://preview-chat-*.space-z.ai http://preview-chat-*.space-z.ai"
     )
     response.headers.set('X-XSS-Protection', '1; mode=block')
-    response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin')
     response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
+  } else {
+    // Page CSP: allow Next.js hydration scripts, styles, data:, blob: and app API/media origins
+    response.headers.set(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.space-z.ai; frame-ancestors 'self' https://*.space-z.ai http://*.space-z.ai https://preview-chat-*.space-z.ai http://preview-chat-*.space-z.ai"
+    )
   }
 
   return response

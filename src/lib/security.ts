@@ -11,12 +11,11 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from 'crypto'
+import { getHmacSecret } from '@/lib/pin-hash'
 
 // ============================================================
 // Threat 2: HMAC Request Signing & JWT Session Tokens
 // ============================================================
-
-const HMAC_SECRET = process.env.NEXTAUTH_SECRET || 'bizledger-hmac-secret-2026'
 
 /**
  * Sign a request payload with HMAC-SHA256.
@@ -25,7 +24,8 @@ const HMAC_SECRET = process.env.NEXTAUTH_SECRET || 'bizledger-hmac-secret-2026'
  */
 export function signRequest(method: string, path: string, body: string, timestamp: number): string {
   const payload = `${method.toUpperCase()}${path}${body}${timestamp}`
-  return createHmac('sha256', HMAC_SECRET).update(payload).digest('hex')
+  const secret = getHmacSecret()
+  return createHmac('sha256', secret).update(payload).digest('hex')
 }
 
 /**
@@ -70,7 +70,8 @@ export function generateSessionToken(businessId: string, role: string, expiresIn
     exp: Date.now() + expiresInSeconds * 1000,
   }
   const payloadStr = Buffer.from(JSON.stringify(payload)).toString('base64url')
-  const sig = createHmac('sha256', HMAC_SECRET).update(payloadStr).digest('base64url')
+  const secret = getHmacSecret()
+  const sig = createHmac('sha256', secret).update(payloadStr).digest('base64url')
   return `${payloadStr}.${sig}`
 }
 
@@ -82,7 +83,8 @@ export function verifySessionToken(token: string): { biz: string; role: string; 
     const [payloadStr, sig] = token.split('.')
     if (!payloadStr || !sig) return null
 
-    const expectedSig = createHmac('sha256', HMAC_SECRET).update(payloadStr).digest('base64url')
+    const secret = getHmacSecret()
+    const expectedSig = createHmac('sha256', secret).update(payloadStr).digest('base64url')
     const a = Buffer.from(sig, 'base64url')
     const b = Buffer.from(expectedSig, 'base64url')
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null

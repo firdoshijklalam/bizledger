@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import Fuse from 'fuse.js'
 import { phoneticMatch, transliterateBengaliToEnglish, transliterateEnglishToBengali } from '@/lib/transliteration'
 import { encodeT9, phoneContiguousDigitMatch } from '@/lib/search-engine'
@@ -277,25 +277,32 @@ export function usePhoneticSearch<T extends Record<string, any>>(
       __searchValues: getSearchValues ? getSearchValues(item).join(' ') : '',
     }))
 
-    const fuse = new Fuse(fuseData, {
-      keys: fuseKeys,
-      // §BALANCED: threshold 0.35 — sweet spot between too loose (0.5, false
-      // positives like "Das" matching "Maa Lakshmi Bhandar") and too strict
-      // (0.25, rejects "Firdaus" vs "Firdosh" which is a common typo).
-      // At 0.35, Fuse tolerates 1-2 character differences (typos) but
-      // requires the majority of characters to match in order.
-      threshold: 0.35,
-      // §BALANCED: ignoreLocation: true allows matches anywhere in the string.
-      // This is needed because "Alam" at the end of "Firdosh Alam" must match
-      // even though it's far from the start. Without this, multi-word queries
-      // that match at the end would be missed.
-      ignoreLocation: true,
-      // §BALANCED: minMatchCharLength: 2 — at least 2 consecutive chars must
-      // match. Prevents single-char scattered matches but allows 2-char
-      // substrings like "Fi" or "Al" to contribute to the score.
-      minMatchCharLength: 2,
-      includeScore: true,
-    })
+    // §FUSE-INDEX-PERSISTENCE: Persist Fuse index via useRef keyed on data identity.
+    // This avoids rebuilding the index on every keystroke — only rebuilds when
+    // the underlying data array reference changes (new fetch). The index is built
+    // once per data version and reused across query changes.
+    const fuseIndexRef = useRef<{ dataVersion: number; fuse: Fuse<any> } | null>(null)
+    const dataVersionRef = useRef(0)
+    
+    // Increment data version when data array reference changes
+    const dataVersion = useMemo(() => {
+      dataVersionRef.current++
+      return dataVersionRef.current
+    }, [data]) // Only changes when data array reference changes
+    
+    if (!fuseIndexRef.current || fuseIndexRef.current.dataVersion !== dataVersion) {
+      fuseIndexRef.current = {
+        dataVersion,
+        fuse: new Fuse(fuseData, {
+          keys: fuseKeys,
+          threshold: 0.35,
+          ignoreLocation: true,
+          minMatchCharLength: 2,
+          includeScore: true,
+        }),
+      }
+    }
+    const fuse = fuseIndexRef.current.fuse
     const fuzzyResults = fuse.search(query).map((r) => {
       // Strip the virtual fields before returning
       const { __searchName, __searchValues, ...rest } = r.item

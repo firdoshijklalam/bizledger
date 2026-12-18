@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db, getCurrentBusiness } from '@/lib/db'
-import { createHash } from 'crypto'
 import { apiError } from '@/lib/api-error'
+import { hashPin, verifyPin } from '@/lib/pin-hash'
 
 // Biometric action gate verification (PRD Part 32 §1).
 // POST  — verify a PIN or fingerprint attempt against the 5 action gates.
@@ -13,14 +13,6 @@ type GateType =
   | 'data_export'
   | 'inventory_price'
   | 'danger_zone'
-
-function hashPin(pin: string): string {
-  // §SECURITY: Use NEXTAUTH_SECRET from env. Non-obvious fallback if not set.
-  const secret = process.env.NEXTAUTH_SECRET || 'bizledger-fb2a7c9e-gate-salt-v1'
-  return createHash('sha256')
-    .update(pin + secret)
-    .digest('hex')
-}
 
 async function logGate(args: {
   businessId: string
@@ -95,7 +87,7 @@ export async function POST(req: NextRequest) {
       // without knowing the real PIN. Now, if no PIN is set, the gate is
       // simply disabled (returns "PIN not set" error). Merchants MUST
       // configure a PIN in Settings → Security before gates are active.
-      const effectivePinHash = settings.pinHash
+      const effectivePinHash = settings.pinHash!
       const isPinEnabled = settings.pinEnabled && !!settings.pinHash
 
       if (!isPinEnabled) {
@@ -114,7 +106,7 @@ export async function POST(req: NextRequest) {
         })
       }
 
-      if (!pin || hashPin(pin) !== effectivePinHash) {
+      if (!pin || !verifyPin(pin, effectivePinHash)) {
         // Threat 4: Exponential backoff brute-force protection
         const { recordFailedPINAttempt, getLockoutMessage, getClientIP } = await import('@/lib/security')
         const clientIP = getClientIP(req)
@@ -126,7 +118,7 @@ export async function POST(req: NextRequest) {
           method: 'pin',
           result: failResult.locked ? 'locked' : 'failed',
           staffName,
-          metadata: { ...metadata, lockoutLevel: failResult.lockoutLevel },
+          metadata: { ...(metadata ?? {}), lockoutLevel: failResult.lockoutLevel },
         })
 
         if (failResult.locked) {
@@ -189,10 +181,14 @@ export async function POST(req: NextRequest) {
       } else {
         // Demo fallback: accept any registered "primary" fingerprint so the
         // simulator button on the client can complete a gate flow.
-        record = await db.fingerprintRecord.findFirst({
-          where: { businessId: business.id, role: 'primary' },
-          include: { party: true },
-        })
+        // §PRODUCTION-GUARD: Strictly disabled in production — never allow
+        // arbitrary fingerprint bypass in production.
+        if (process.env.NODE_ENV !== 'production') {
+          record = await db.fingerprintRecord.findFirst({
+            where: { businessId: business.id, role: 'primary' },
+            include: { party: true },
+          })
+        }
       }
 
       if (!record) {
@@ -202,7 +198,7 @@ export async function POST(req: NextRequest) {
           method: 'biometric',
           result: 'failed',
           staffName,
-          metadata: { fingerprintHash: fingerprintHash ?? null },
+          metadata: { fingerprintHash: fingerprintHash ?? 'none' },
         })
         return NextResponse.json({
           ok: false,

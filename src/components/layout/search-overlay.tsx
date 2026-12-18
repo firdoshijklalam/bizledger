@@ -28,6 +28,7 @@ export function SearchOverlay() {
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [txns, setTxns] = useState<Transaction[]>([])
   const [showMore, setShowMore] = useState<Record<string, boolean>>({})
+  const [lastFetch, setLastFetch] = useState<number>(0)
 
   // Debounce search query (200ms)
   useEffect(() => {
@@ -38,14 +39,22 @@ export function SearchOverlay() {
     return () => { if (debounceRef.current) clearTimeout(debounceRef.current) }
   }, [q])
 
-  useEffect(() => {
-    if (!showSearch) return
-    Promise.all([
-      fetch('/api/parties').then((r) => r.json()),
-      fetch('/api/products').then((r) => r.json()),
-      fetch('/api/invoices').then((r) => r.json()),
-      fetch('/api/transactions').then((r) => r.json()),
-    ]).then(([p, pr, inv, tx]) => {
+  // §ENTITY-CACHE: Cache entity fetches with 30s TTL to avoid refetching
+  // everything on every search open. Invalidate on explicit refresh.
+  const CACHE_TTL_MS = 30_000
+
+  async function fetchEntities(force = false) {
+    const now = Date.now()
+    if (!force && now - lastFetch < CACHE_TTL_MS && parties.length > 0) {
+      return // use cached data
+    }
+    try {
+      const [p, pr, inv, tx] = await Promise.all([
+        fetch('/api/parties').then((r) => r.json()),
+        fetch('/api/products').then((r) => r.json()),
+        fetch('/api/invoices').then((r) => r.json()),
+        fetch('/api/transactions').then((r) => r.json()),
+      ])
       const partyList = (Array.isArray(p) ? p : (p?.items || []))
       const prodList = (Array.isArray(pr) ? pr : (pr?.items || []))
       const invList = (Array.isArray(inv) ? inv : (inv?.items || []))
@@ -54,7 +63,15 @@ export function SearchOverlay() {
       setProducts(prodList)
       setInvoices(invList)
       setTxns(txList)
-    })
+      setLastFetch(now)
+    } catch (e) {
+      console.error('Failed to fetch search entities:', e)
+    }
+  }
+
+  useEffect(() => {
+    if (!showSearch) return
+    fetchEntities()
   }, [showSearch])
 
   // §UNIFIED-SEARCH: One engine handles parties, products, invoices, transactions.

@@ -91,6 +91,12 @@ const LOCKOUT_DURATIONS = [
 ]
 
 /**
+ * Lockout decay: reduce lockout level by 1 after this many ms of no failures.
+ * 1 hour = 60 * 60 * 1000 ms.
+ */
+const LOCKOUT_DECAY_MS = 60 * 60 * 1000
+
+/**
  * Record a failed PIN attempt and return the new lockout state.
  */
 export function recordFailedPINAttempt(identifier: string): {
@@ -107,8 +113,19 @@ export function recordFailedPINAttempt(identifier: string): {
     lastFailedAt: 0,
   }
 
+  const now = Date.now()
+
+  // §LOCKOUT-DECAY: If enough time has passed since last failure, decay the lockout level
+  if (state.lockoutLevel > 0 && state.lastFailedAt > 0 && now - state.lastFailedAt > LOCKOUT_DECAY_MS) {
+    state.lockoutLevel = Math.max(0, state.lockoutLevel - 1)
+    // If we decayed to 0, clear the lockedUntil
+    if (state.lockoutLevel === 0) {
+      state.lockedUntil = null
+    }
+  }
+
   state.failedAttempts++
-  state.lastFailedAt = Date.now()
+  state.lastFailedAt = now
 
   // After every 2 fails, escalate to the next lockout level
   if (state.failedAttempts >= 2) {
@@ -139,6 +156,7 @@ export function recordFailedPINAttempt(identifier: string): {
 
 /**
  * Check if an identifier is currently locked out.
+ * Also applies lockout decay if the lockout has expired.
  */
 export function isLockedOut(identifier: string): {
   locked: boolean
@@ -165,9 +183,11 @@ export function isLockedOut(identifier: string): {
     }
   }
 
-  // Lockout expired — reset
+  // Lockout expired — decay the lockout level and reset
   state.lockedUntil = null
   state.failedAttempts = 0
+  // Decay lockout level by 1 (but not below 0)
+  state.lockoutLevel = Math.max(0, state.lockoutLevel - 1)
   bruteForceStates.set(identifier, state)
   return { locked: false, lockedUntil: null, remainingMs: 0, lockoutLevel: state.lockoutLevel }
 }
@@ -209,6 +229,12 @@ export interface LocationVerification {
   cellTowerLng?: number
   ipLat?: number          // from IP geolocation API
   ipLng?: number
+  // Vercel Edge geo headers (available in middleware / API routes on Vercel)
+  vercelIpLat?: number
+  vercelIpLng?: number
+  vercelIpCountry?: string
+  vercelIpRegion?: string
+  vercelIpCity?: string
 }
 
 export interface LocationTrustResult {
@@ -218,27 +244,40 @@ export interface LocationTrustResult {
   triangulatedLat: number
   triangulatedLng: number
   spoofingDetected: boolean
+  sourcesUsed: string[]   // which sources contributed to triangulation
 }
 
 /**
  * Cross-verify GPS location with cell tower and IP geolocation.
  * If all 3 sources agree within a tolerance, the location is trusted.
  * If GPS differs significantly from cell/IP, it's likely spoofed.
+ * 
+ * Supports Vercel's built-in server-side geolocation headers:
+ * - x-vercel-ip-latitude / x-vercel-ip-longitude
+ * - x-vercel-ip-country / x-vercel-ip-region / x-vercel-ip-city
  */
 export function verifyLocation(loc: LocationVerification): LocationTrustResult {
   const sources: Array<{ lat: number; lng: number; name: string; weight: number }> = []
+  const sourcesUsed: string[] = []
 
   // GPS (lowest trust — can be spoofed by fake GPS apps)
   sources.push({ lat: loc.gpsLat, lng: loc.gpsLng, name: 'GPS', weight: 0.4 })
+  sourcesUsed.push('GPS')
 
   // Cell tower (higher trust — harder to spoof)
   if (loc.cellTowerLat != null && loc.cellTowerLng != null) {
     sources.push({ lat: loc.cellTowerLat, lng: loc.cellTowerLng, name: 'Cell', weight: 0.35 })
+    sourcesUsed.push('Cell')
   }
 
   // IP geolocation (highest trust — can't be easily spoofed without VPN/proxy)
-  if (loc.ipLat != null && loc.ipLng != null) {
+  // Prefer Vercel's geo headers if available (more accurate, no external API call needed)
+  if (loc.vercelIpLat != null && loc.vercelIpLng != null) {
+    sources.push({ lat: loc.vercelIpLat, lng: loc.vercelIpLng, name: 'IP (Vercel)', weight: 0.35 })
+    sourcesUsed.push('IP (Vercel)')
+  } else if (loc.ipLat != null && loc.ipLng != null) {
     sources.push({ lat: loc.ipLat, lng: loc.ipLng, name: 'IP', weight: 0.25 })
+    sourcesUsed.push('IP')
   }
 
   // If only GPS is available, trust is low
@@ -250,6 +289,7 @@ export function verifyLocation(loc: LocationVerification): LocationTrustResult {
       triangulatedLat: loc.gpsLat,
       triangulatedLng: loc.gpsLng,
       spoofingDetected: false,
+      sourcesUsed,
     }
   }
 
@@ -283,6 +323,7 @@ export function verifyLocation(loc: LocationVerification): LocationTrustResult {
     triangulatedLat: triLat,
     triangulatedLng: triLng,
     spoofingDetected,
+    sourcesUsed,
   }
 }
 

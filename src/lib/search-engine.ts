@@ -816,18 +816,46 @@ function matchToken(
 /**
  * Find character ranges in the ORIGINAL canonical string that correspond to a
  * Bengali vowel-normalized match. We do this by walking both strings in lock-step
- * (since NFC normalization preserves char count for Bengali text in practice).
+ * with proper character-by-character alignment to handle vowel sign changes.
  */
 function findVariantRangesInOriginal(canonical: string, query: string): VisibleRange[] {
   const canonNorm = normalizeBengaliVowels(normalize(canonical))
   const queryNorm = normalizeBengaliVowels(normalize(query))
   if (queryNorm.length < 2) return []
   const ranges: VisibleRange[] = []
+  
+  // Build a mapping from normalized indices to original indices
+  // We walk both strings simultaneously to track where each normalized char came from
+  const normToOrig: number[] = [] // normToOrig[i] = original index for normalized char at i
+  let origIdx = 0
+  for (const ch of canonNorm) {
+    // Find the next matching character in original (after NFC normalization)
+    while (origIdx < canonical.length) {
+      const origChar = canonical[origIdx]
+      const origNorm = normalizeBengaliVowels(normalize(origChar))
+      if (origNorm === ch || (origNorm.length === 0 && ch.length > 0)) {
+        // This original character contributes to the normalized character
+        normToOrig.push(origIdx)
+        origIdx++
+        break
+      }
+      // This original character was removed by normalization (e.g., vowel sign removed)
+      // Skip it but don't advance normToOrig
+      origIdx++
+    }
+  }
+  
+  // Now find all occurrences of queryNorm in canonNorm and map back to original indices
   let from = 0
   while (true) {
     const idx = canonNorm.indexOf(queryNorm, from)
     if (idx < 0) break
-    ranges.push({ start: idx, end: idx + queryNorm.length })
+    // Map normalized indices back to original indices
+    const startOrig = normToOrig[idx]
+    const endOrig = normToOrig[Math.min(idx + queryNorm.length - 1, normToOrig.length - 1)]
+    if (startOrig !== undefined && endOrig !== undefined) {
+      ranges.push({ start: startOrig, end: endOrig + 1 })
+    }
     from = idx + queryNorm.length
   }
   return ranges
