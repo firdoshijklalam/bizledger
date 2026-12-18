@@ -80,7 +80,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Party name is required' }, { status: 400 })
     }
     // P0 #1: Allow negative opening balance for supplier/both types (payable/advance)
-    // Per Phase-A signed-balance convention: +ve = receivable (customer owes us), -ve = payable (we owe supplier)
+    // Per Phase-A signed-balance convention: +ve = receivable (customer owes us), -ve = payable (we owe supplier/advance from customer)
     const rawOpeningBalance = body.openingBalance
     const openingBalance = rawOpeningBalance === undefined || rawOpeningBalance === null || rawOpeningBalance === ''
       ? 0
@@ -88,12 +88,11 @@ export async function POST(req: NextRequest) {
     if (!Number.isFinite(openingBalance)) {
       return NextResponse.json({ error: 'Opening balance must be a valid number' }, { status: 400 })
     }
-    // Reject negative opening balance ONLY for customer type
-    // Suppliers/both can have negative (payable) or positive (advance we hold)
+    // P0 #1 FIX: Allow negative opening balance for ALL types
+    // Negative = payable (we owe supplier) OR advance payment from customer
+    // Both are valid business scenarios
     const partyType = body.type || 'customer'
-    if (partyType === 'customer' && openingBalance < 0) {
-      return NextResponse.json({ error: 'Customer opening balance cannot be negative' }, { status: 400 })
-    }
+    // No longer reject negative for customers — advance payments are valid
 
     // §3: Auto-generate phonetic search tags from the party name
     const searchTags = JSON.stringify(generateSearchTags(body.name || ''))

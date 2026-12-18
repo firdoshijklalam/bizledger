@@ -124,6 +124,7 @@ export function middleware(req: NextRequest) {
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://*.space-z.ai; frame-ancestors 'self' https://*.space-z.ai http://*.space-z.ai https://preview-chat-*.space-z.ai http://preview-chat-*.space-z.ai"
     )
+    response.headers.set('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(self)')
   }
 
   return response

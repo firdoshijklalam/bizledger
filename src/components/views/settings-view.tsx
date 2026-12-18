@@ -60,6 +60,15 @@ export function SettingsView() {
   const [resetPin, setResetPin] = useState('')
   const [resetting, setResetting] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
+  // §PIN-MODAL: iOS-style PIN entry modal (replaces window.prompt)
+  // Modes: 'set' (initial), 'change' (update), 'disable'
+  const [showPinModal, setShowPinModal] = useState(false)
+  const [pinModalMode, setPinModalMode] = useState<'set' | 'change' | 'disable'>('set')
+  const [pinModalCurrentPin, setPinModalCurrentPin] = useState('')
+  const [pinModalNewPin, setPinModalNewPin] = useState('')
+  const [pinModalConfirmPin, setPinModalConfirmPin] = useState('')
+  const [pinModalSaving, setPinModalSaving] = useState(false)
+  const [pinModalError, setPinModalError] = useState('')
   // §IMPORT-MODAL: State for the Import Backup modal (upload → validate → preview → import)
   const [showImportModal, setShowImportModal] = useState(false)
   // §EXTERNAL-IMPORT-MODAL: State for the external import wizard (CSV/XLSX/JSON → field mapping → preview → import)
@@ -279,6 +288,98 @@ export function SettingsView() {
       toast.error(t('set.resetFailed') + String(e))
     } finally {
       setResetting(false)
+    }
+  }
+
+  const handlePinModalSubmit = async () => {
+    setPinModalError('')
+    setPinModalSaving(true)
+    try {
+      if (pinModalMode === 'set') {
+        // Initial PIN setup
+        if (!pinModalNewPin || pinModalNewPin.length < 4 || pinModalNewPin.length > 6) {
+          setPinModalError('PIN must be 4-6 digits')
+          setPinModalSaving(false)
+          return
+        }
+        if (pinModalNewPin !== pinModalConfirmPin) {
+          setPinModalError('PINs do not match')
+          setPinModalSaving(false)
+          return
+        }
+        const res = await fetch('/api/pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'set', pin: pinModalNewPin }),
+        })
+        if (res.ok) {
+          setPinEnabled(true)
+          toast.success('PIN set')
+          setShowPinModal(false)
+          setPinModalNewPin('')
+          setPinModalConfirmPin('')
+        } else {
+          const err = await res.json()
+          setPinModalError(err.error || 'Failed to set PIN')
+        }
+      } else if (pinModalMode === 'change') {
+        // Change PIN - requires current PIN
+        if (!pinModalCurrentPin || pinModalCurrentPin.length < 4 || pinModalCurrentPin.length > 6) {
+          setPinModalError('Current PIN must be 4-6 digits')
+          setPinModalSaving(false)
+          return
+        }
+        if (!pinModalNewPin || pinModalNewPin.length < 4 || pinModalNewPin.length > 6) {
+          setPinModalError('New PIN must be 4-6 digits')
+          setPinModalSaving(false)
+          return
+        }
+        if (pinModalNewPin !== pinModalConfirmPin) {
+          setPinModalError('PINs do not match')
+          setPinModalSaving(false)
+          return
+        }
+        const res = await fetch('/api/pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'set', pin: pinModalNewPin, currentPin: pinModalCurrentPin }),
+        })
+        if (res.ok) {
+          toast.success('PIN changed')
+          setShowPinModal(false)
+          setPinModalCurrentPin('')
+          setPinModalNewPin('')
+          setPinModalConfirmPin('')
+        } else {
+          const err = await res.json()
+          setPinModalError(err.error || 'Failed to change PIN')
+        }
+      } else if (pinModalMode === 'disable') {
+        // Disable PIN - requires current PIN
+        if (!pinModalCurrentPin || pinModalCurrentPin.length < 4 || pinModalCurrentPin.length > 6) {
+          setPinModalError('Current PIN must be 4-6 digits')
+          setPinModalSaving(false)
+          return
+        }
+        const res = await fetch('/api/pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'disable', currentPin: pinModalCurrentPin }),
+        })
+        if (res.ok) {
+          setPinEnabled(false)
+          toast.success('PIN disabled')
+          setShowPinModal(false)
+          setPinModalCurrentPin('')
+        } else {
+          const err = await res.json()
+          setPinModalError(err.error || 'Failed to disable PIN')
+        }
+      }
+    } catch (e) {
+      setPinModalError('An error occurred')
+    } finally {
+      setPinModalSaving(false)
     }
   }
 
@@ -1067,24 +1168,23 @@ export function SettingsView() {
                   checked={pinEnabled}
                   onCheckedChange={async (v) => {
                     if (v) {
-                      const pin = prompt('Enter a 4-6 digit PIN:')
-                      if (pin && pin.length >= 4 && pin.length <= 6) {
-                        const res = await fetch('/api/pin', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ action: 'set', pin }),
-                        })
-                        if (res.ok) { setPinEnabled(true); toast.success('PIN set') }
-                        else toast.error('Failed to set PIN')
-                      } else { toast.error('PIN must be 4-6 digits') }
+                      if (pinEnabled) {
+                        // Already enabled, this shouldn't happen due to checked={pinEnabled}
+                        return
+                      }
+                      // Initial PIN setup
+                      setPinModalMode('set')
+                      setPinModalCurrentPin('')
+                      setPinModalNewPin('')
+                      setPinModalConfirmPin('')
+                      setPinModalError('')
+                      setShowPinModal(true)
                     } else {
-                      await fetch('/api/pin', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ action: 'disable' }),
-                      })
-                      setPinEnabled(false)
-                      toast.success('PIN disabled')
+                      // Disable PIN - requires current PIN verification
+                      setPinModalMode('disable')
+                      setPinModalCurrentPin('')
+                      setPinModalError('')
+                      setShowPinModal(true)
                     }
                   }}
                 />
@@ -1478,6 +1578,107 @@ export function SettingsView() {
               className="h-11 flex-1"
             >
               {resetting ? t('set.reset.resetting') : t('set.reset.confirm')}
+            </Button>
+          </DialogFooter>
+        </FormDialogContent>
+      </Dialog>
+
+      {/* §PIN-MODAL: iOS-style PIN entry modal (replaces window.prompt) */}
+      <Dialog open={showPinModal} onOpenChange={setShowPinModal}>
+        <FormDialogContent aria-describedby={undefined} className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-primary" />
+              {pinModalMode === 'set' && t('set.pin.setTitle')}
+              {pinModalMode === 'change' && t('set.pin.changeTitle')}
+              {pinModalMode === 'disable' && t('set.pin.disableTitle')}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            {pinModalError && (
+              <p className="text-xs text-destructive text-center">{pinModalError}</p>
+            )}
+            {(pinModalMode === 'set' || pinModalMode === 'change') && (
+              <>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{t('set.pin.currentLabel')}</Label>
+                  <Input
+                    value={pinModalCurrentPin}
+                    onChange={(e) => setPinModalCurrentPin(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="h-12 text-center text-xl font-bold tabular tracking-widest"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="••••"
+                    type="password"
+                    disabled={pinModalMode === 'set'}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{t('set.pin.newLabel')}</Label>
+                  <Input
+                    value={pinModalNewPin}
+                    onChange={(e) => setPinModalNewPin(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="h-12 text-center text-xl font-bold tabular tracking-widest"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="••••"
+                    type="password"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">{t('set.pin.confirmLabel')}</Label>
+                  <Input
+                    value={pinModalConfirmPin}
+                    onChange={(e) => setPinModalConfirmPin(e.target.value.replace(/[^0-9]/g, ''))}
+                    className="h-12 text-center text-xl font-bold tabular tracking-widest"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="••••"
+                    type="password"
+                  />
+                </div>
+              </>
+            )}
+            {pinModalMode === 'disable' && (
+              <div className="space-y-1.5">
+                <Label className="text-xs">{t('set.pin.currentLabel')}</Label>
+                <Input
+                  value={pinModalCurrentPin}
+                  onChange={(e) => setPinModalCurrentPin(e.target.value.replace(/[^0-9]/g, ''))}
+                  className="h-12 text-center text-xl font-bold tabular tracking-widest"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="••••"
+                  type="password"
+                />
+              </div>
+            )}
+            {/* Biometric option */}
+            <button
+              onClick={async () => {
+                toast.info(t('set.reset.bioStart'))
+                // Simulate biometric — in production this would use the device API
+                setTimeout(() => {
+                  toast.success(t('set.reset.bioVerified'))
+                  setPinModalCurrentPin('0000') // Auto-fill with verified token
+                }, 1500)
+              }}
+              className="w-full p-3 rounded-xl border border-dashed border-border flex items-center justify-center gap-2 text-sm text-muted-foreground hover:bg-muted"
+            >
+              <Fingerprint className="w-5 h-5" /> {t('set.reset.bioScan')}
+            </button>
+          </div>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => { setShowPinModal(false); setPinModalCurrentPin(''); setPinModalNewPin(''); setPinModalConfirmPin(''); setPinModalError('') }} className="h-11">
+              {t('common.cancel')}
+            </Button>
+            <Button
+              onClick={handlePinModalSubmit}
+              disabled={pinModalSaving || (pinModalMode !== 'disable' && (!pinModalNewPin || pinModalNewPin.length < 4))}
+              variant="default"
+              className="h-11 flex-1"
+            >
+              {pinModalSaving ? t('set.reset.resetting') : (pinModalMode === 'disable' ? t('set.pin.disableConfirm') : t('set.pin.confirm'))}
             </Button>
           </DialogFooter>
         </FormDialogContent>

@@ -191,6 +191,15 @@ const en: Dict = {
   'set.reset.bioVerified': 'Biometric verified ✅',
   'set.reset.confirm': 'Confirm Reset',
   'set.reset.resetting': 'Resetting…',
+  // §PIN-MODAL: iOS-style PIN entry modal
+  'set.pin.setTitle': 'Set App PIN',
+  'set.pin.changeTitle': 'Change App PIN',
+  'set.pin.disableTitle': 'Disable App PIN',
+  'set.pin.currentLabel': 'Current PIN',
+  'set.pin.newLabel': 'New PIN',
+  'set.pin.confirmLabel': 'Confirm PIN',
+  'set.pin.confirm': 'Confirm',
+  'set.pin.disableConfirm': 'Disable',
   // §MESSAGE-TEMPLATES (Task 8): per-business customizable customer messages
   'set.tpl.title': 'Message Templates',
   'set.tpl.sub': 'Customize the messages your customers receive — payment reminders, overdue nudges and feedback requests.',
@@ -726,7 +735,16 @@ const bn: Dict = {
   'set.reset.bioVerified': 'বায়োমেট্রিক ভেরিফাইড ✅',
   'set.reset.confirm': 'রিসেট নিশ্চিত করুন',
   'set.reset.resetting': 'রিসেট হচ্ছে…',
-  // §MESSAGE-TEMPLATES (Task 8)
+  // §PIN-MODAL: iOS-style PIN entry modal
+  'set.pin.setTitle': 'অ্যাপ পিন সেট করুন',
+  'set.pin.changeTitle': 'অ্যাপ পিন পরিবর্তন করুন',
+  'set.pin.disableTitle': 'অ্যাপ পিন বন্ধ করুন',
+  'set.pin.currentLabel': 'বর্তমান পিন',
+  'set.pin.newLabel': 'নতুন পিন',
+  'set.pin.confirmLabel': 'পিন নিশ্চিত করুন',
+  'set.pin.confirm': 'নিশ্চিত করুন',
+  'set.pin.disableConfirm': 'বন্ধ করুন',
+  // §MESSAGE-TEMPLATES (Task 8): per-business customizable customer messages
   'set.tpl.title': 'মেসেজ টেমপ্লেট',
   'set.tpl.sub': 'গ্রাহকরা যে মেসেজ পাবেন তা নিজের মতো সাজান — পেমেন্ট রিমাইন্ডার, বকেয়া তাগাদা ও ফিডব্যাক অনুরোধ।',
   'set.tpl.langNote': 'অ্যাপের ভাষা {lang} হলে প্রযোজ্য',
@@ -1259,7 +1277,16 @@ const hi: Dict = {
   'set.reset.bioVerified': 'बायोमेट्रिक वेरिफ़ाइड ✅',
   'set.reset.confirm': 'रीसेट की पुष्टि करें',
   'set.reset.resetting': 'रीसेट हो रहा है…',
-  // §MESSAGE-TEMPLATES (Task 8)
+  // §PIN-MODAL: iOS-style PIN entry modal
+  'set.pin.setTitle': 'ऐप पिन सेट करें',
+  'set.pin.changeTitle': 'ऐप पिन बदलें',
+  'set.pin.disableTitle': 'ऐप पिन बंद करें',
+  'set.pin.currentLabel': 'वर्तमान पिन',
+  'set.pin.newLabel': 'नया पिन',
+  'set.pin.confirmLabel': 'पिन की पुष्टि करें',
+  'set.pin.confirm': 'पुष्टि करें',
+  'set.pin.disableConfirm': 'बंद करें',
+  // §MESSAGE-TEMPLATES (Task 8): per-business customizable customer messages
   'set.tpl.title': 'मैसेज टेम्पलेट',
   'set.tpl.sub': 'ग्राहकों को भेजे जाने वाले मैसेज अपने हिसाब से सजाएं — भुगतान रिमाइंडर, बकाया ताग़ादा और फ़ीडबैक रिक्वेस्ट।',
   'set.tpl.langNote': 'ऐप की भाषा {lang} होने पर लागू',
