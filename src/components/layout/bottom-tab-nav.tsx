@@ -83,6 +83,7 @@ export function BottomTabNav() {
     } else {
       popSubViewsToRoot()
       setActiveView(id)
+      setMoreOpen(false) // Auto-close More sheet when navigating via bottom tabs
     }
   }
 
