@@ -6,7 +6,7 @@ import { useFetch } from '@/hooks/use-fetch'
 import { Home, BookOpen, Package, Receipt, MoreHorizontal, BarChart3, Sparkles, Settings, Bell, Store, Users, History, ShoppingBag, ClipboardList, MessageSquare, MessageCircle, ListTodo } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ViewId } from '@/lib/types'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { X } from 'lucide-react'
 
 const TABS: Array<{ id: ViewId | 'more'; icon: typeof Home; labelKey: string }> = [
@@ -86,6 +86,11 @@ export function BottomTabNav() {
       setMoreOpen(false) // Auto-close More sheet when navigating via bottom tabs
     }
   }
+
+  // Auto-close More sheet when activeView changes (e.g. deep links, back navigation, FAB actions)
+  useEffect(() => {
+    if (moreOpen) setMoreOpen(false)
+  }, [activeView, moreOpen])
 
   const pickMore = (id: ViewId) => {
     popSubViewsToRoot()

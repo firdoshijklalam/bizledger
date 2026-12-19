@@ -29,7 +29,6 @@ const QUICK_ACTION_CATALOG: readonly QuickActionDef[] = [
   { id: 'new-invoice', icon: FileText, label: 'New Invoice', labelKey: 'qa.newInvoice', color: 'text-orange-600', primary: false },
   { id: 'view-invoices', icon: FileText, label: 'View Invoices', color: 'text-purple-600', primary: false },
   { id: 'low-stock', icon: AlertTriangle, label: 'Low Stock', color: 'text-red-600', primary: false },
-  { id: 'add-customer', icon: UserPlus, label: 'Add Customer', color: 'text-teal-600', primary: false },
   { id: 'add-supplier', icon: Truck, label: 'Add Supplier', color: 'text-cyan-600', primary: false },
 ]
 
@@ -241,9 +240,18 @@ export function SideDrawerFab() {
 
   const handleAction = (id: string) => {
     if (id === 'quick-sale') { navigateTo('sale-pad'); setFabOpen(false); return }
-    if (id === 'view-invoices') { navigateTo('billing'); setFabOpen(false); return }
+    if (id === 'view-invoices') { 
+      navigateTo('billing'); 
+      // Ensure billing view opens with 'all' filter (invoices list)
+      setTimeout(() => {
+        const s = useAppStore.getState()
+        // The billing view defaults to 'all' filter, so just navigate
+      }, 0)
+      setFabOpen(false); 
+      return 
+    }
     if (id === 'low-stock') { navigateTo('inventory'); setFabOpen(false); return }
-    const vm: Record<string, string> = { 'add-party': 'khata', 'add-product': 'inventory', 'add-transaction': 'khata', 'add-customer': 'khata', 'add-supplier': 'khata' }
+    const vm: Record<string, string> = { 'add-party': 'khata', 'add-product': 'inventory', 'add-transaction': 'khata', 'add-supplier': 'khata' }
     if (vm[id]) navigateTo(vm[id] as any)
     triggerQuickAction({ id: crypto.randomUUID(), type: id as any })
     setFabOpen(false)
@@ -527,7 +535,6 @@ export function SideDrawerFab() {
           { id: 'new-invoice', label: 'New Invoice' },
           { id: 'view-invoices', label: 'View Invoices' },
           { id: 'low-stock', label: 'Low Stock' },
-          { id: 'add-customer', label: 'Add Customer' },
           { id: 'add-supplier', label: 'Add Supplier' },
         ]}
         supportsReorder
