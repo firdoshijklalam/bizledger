@@ -60,7 +60,7 @@ export function middleware(req: NextRequest) {
     loginUrl.search = ''
     loginUrl.searchParams.set('next', pathname + req.nextUrl.search)
     const redirectResponse = NextResponse.redirect(loginUrl)
-    // Apply security headers to the redirect response as well
+    // Apply security headers to the redirect response as well — includes camera=(self) for OCR scanner
     redirectResponse.headers.set('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)')
     redirectResponse.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
     redirectResponse.headers.set('X-Content-Type-Options', 'nosniff')
